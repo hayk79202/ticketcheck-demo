@@ -54,7 +54,14 @@ export default {
       engine: web(),
       app: {
         url: APP_URL,
-        command: { executable: 'npm', args: ['run', 'dev'], reuseExisting: true, log: '.e2e/logs/app.log' },
+        // Production build, not `npm run dev`: a dev server is still compiling when the agent
+        // starts clicking, so the page looks dead to it. CI runs `npm run build` first.
+        command: {
+          executable: 'npm',
+          args: ['run', process.env.CI ? 'start' : 'dev'],
+          reuseExisting: true,
+          log: '.e2e/logs/app.log',
+        },
       },
     },
   ],
