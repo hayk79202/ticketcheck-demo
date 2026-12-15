@@ -1,0 +1,30 @@
+{
+  "name": "ticketcheck-demo",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "next dev -p 3000",
+    "build": "next build",
+    "start": "next start -p 3000",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "next": "16.5.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@ai-sdk/anthropic": "4.0.120",
+    "@e2e-dev/web": "0.17.2",
+    "@types/node": "26.6.12",
+    "@types/react": "19.3.3",
+    "ai": "7.1.5",
+    "e2e": "0.26.1",
+    "typescript": "7.0.2",
+    "zod": "4.6.7"
+  },
+  "engines": {
+    "node": ">=24.8.0"
+  }
+}
