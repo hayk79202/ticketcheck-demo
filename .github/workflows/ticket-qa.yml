@@ -39,6 +39,8 @@ jobs:
       - run: npm install --no-audit --no-fund
       - name: Install browser
         run: npx e2e-web install chromium --with-deps
+      - name: Build the app
+        run: npm run build
       - name: Build the goal from the linked issue
         if: matrix.mode != 'plain'
         env:
