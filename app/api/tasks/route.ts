@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { currentUser } from '@/lib/session';
-import { nextId, search, tasks, validateDue, validateTitle, view } from '@/lib/tasks';
+import { clearDone, nextId, search, tasks, validateDue, validateTitle, view } from '@/lib/tasks';
 
 export async function GET(req: Request) {
   const user = await currentUser();
@@ -24,4 +24,11 @@ export async function POST(req: Request) {
   };
   tasks.push(task);
   return NextResponse.json(view(user, task), { status: 201 });
+}
+
+/** Clear done tasks. */
+export async function DELETE() {
+  const user = await currentUser();
+  if (!user) return NextResponse.json({ error: 'Sign in first' }, { status: 401 });
+  return NextResponse.json({ removed: clearDone() });
 }
