@@ -4,11 +4,12 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { z } from 'zod';
+import { describeText, makeText, recipeInputs, shorten } from './text.mjs';
 
 export const REPLAYS = 2;
 const UI_TIMEOUT = 5_000;
 
-// ---- Exact-length text: the AI names a length, code does the counting. ----
+// ---- What the AI may send. ----
 
 export const textSchema = z.union([
   z.string().max(60).describe('Short literal text, at most 60 characters. Longer text must use the object form.'),
@@ -21,19 +22,6 @@ export const textSchema = z.union([
     })
     .describe('Text of an exact length, built and counted by code'),
 ]);
-
-export function makeText(spec) {
-  if (typeof spec === 'string') return spec;
-  const { char = 'a', length, spacesBefore = 0, spacesAfter = 0 } = spec;
-  return ' '.repeat(spacesBefore) + char.repeat(length) + ' '.repeat(spacesAfter);
-}
-
-export function describeText(value) {
-  const trimmed = value.trim().length;
-  if (value.length === 0) return 'empty';
-  if (trimmed === 0) return `${value.length} characters, only spaces`;
-  return trimmed === value.length ? `${value.length} characters` : `${value.length} characters, ${trimmed} after trimming`;
-}
 
 const bodySchema = z.record(z.string(), z.union([textSchema, z.number(), z.boolean(), z.null()]));
 
@@ -71,29 +59,32 @@ export async function callApi({ appUrl, cookieFor }, { method, path, asUser, bod
 
 // ---- The recipe. ----
 
-export function recipeSchema(users) {
+export function stepsSchema(users) {
   const asUser = z.enum(users);
+  return z
+    .array(
+      z.discriminatedUnion('do', [
+        z.object({ do: z.literal('api'), method: methodSchema, path: pathSchema.describe('{id} means the id returned by an earlier api step'), asUser, body: bodySchema.optional() }),
+        z.object({ do: z.literal('select'), label: z.string(), option: z.string() }),
+        z.object({ do: z.literal('fill'), label: z.string(), text: textSchema }),
+        z.object({ do: z.literal('toggle'), inRow: z.string().min(1).describe('Text of the list row whose checkbox to click') }),
+        z.object({
+          do: z.literal('click'),
+          button: z.string(),
+          inRow: z.string().min(1).optional().describe('Text of the list row that holds the button'),
+          promptText: textSchema.optional().describe('Answer for a browser prompt this click opens'),
+        }),
+      ]),
+    )
+    .min(1)
+    .max(8);
+}
+
+export function recipeSchema(users) {
   return z.object({
     title: z.string().min(8).max(160).describe('What is wrong, in one line. Use the same title in report_finding.'),
     criterion: z.number().int().min(1).max(20).nullable().describe('Number of the acceptance criterion this breaks, or null'),
-    steps: z
-      .array(
-        z.discriminatedUnion('do', [
-          z.object({ do: z.literal('api'), method: methodSchema, path: pathSchema.describe('{id} means the id returned by an earlier api step'), asUser, body: bodySchema.optional() }),
-          z.object({ do: z.literal('select'), label: z.string(), option: z.string() }),
-          z.object({ do: z.literal('fill'), label: z.string(), text: textSchema }),
-          z.object({ do: z.literal('toggle'), inRow: z.string().min(1).describe('Text of the list row whose checkbox to click') }),
-          z.object({
-            do: z.literal('click'),
-            button: z.string(),
-            inRow: z.string().min(1).optional().describe('Text of the list row that holds the button'),
-            promptText: textSchema.optional().describe('Answer for a browser prompt this click opens'),
-          }),
-        ]),
-      )
-      .min(1)
-      .max(8)
-      .describe('All steps from a fresh page. The last step is the one that shows the bug. Create your own data; do not rely on earlier tests.'),
+    steps: stepsSchema(users).describe('All steps from a fresh page. The last step is the one that shows the bug. Create your own data; do not rely on earlier tests.'),
     correct: z
       .union([
         z.object({ status: z.number().int() }).strict(),
@@ -115,13 +106,6 @@ export function recipeSchema(users) {
   });
 }
 
-/** Every text the recipe sends to the app, as really typed. */
-export const recipeTexts = (recipe) =>
-  recipe.steps
-    .flatMap((s) => (s.do === 'api' ? Object.values(s.body ?? {}) : [s.text, s.promptText]))
-    .filter((v) => typeof v === 'string' || (v !== null && typeof v === 'object'))
-    .map(makeText);
-
 /** Text lengths the title talks about ("119-char title"). Quoted app messages are not claims. */
 const claimedLengths = (title) =>
   [...title.replace(/"[^"]*"/g, ' ').matchAll(/(\d+)(?:\s+\w+)?[\s-]*(?:char|letter|space)/gi)].map((m) => Number(m[1]));
@@ -135,13 +119,17 @@ export function recipeProblem(recipe) {
   if (kinds.some((k) => 'status' in k) && last.do !== 'api') return 'A status can only be checked when the last step is an api step.';
   if (kinds.some((k) => !('status' in k)) && last.do === 'api') return 'When the last step is an api step, give a status in both `correct` and `observed`.';
   if (JSON.stringify(recipe.correct) === JSON.stringify(recipe.observed)) return '`correct` and `observed` are the same, so there is no bug to prove.';
+  // A hand-typed long text has an unknown length, so it may never match and "prove" anything.
+  if (kinds.some((k) => Object.values(k).some((v) => typeof v === 'string' && /(\S)\1{19,}/.test(v)))) {
+    return 'Do not copy long text into `correct` or `observed`. To check that the text was saved, use {newRow: true}.';
+  }
   // A right answer about a 121-character text must not "confirm" a claim about 120 characters.
   const claimed = claimedLengths(recipe.title);
-  const sent = recipeTexts(recipe).flatMap((t) => [t.length, t.trim().length, t.length - t.trim().length]);
+  const sent = recipeInputs(recipe).flatMap(({ text: t }) => [t.length, t.trim().length, t.length - t.trim().length]);
   if (claimed.length && !claimed.some((n) => sent.includes(n))) {
     return `The title talks about ${claimed.join(' and ')} characters, but the texts sent have other lengths. Fix the title or the text.`;
   }
-  if (recipe.observed.newRow === false) return '`observed` {newRow: false} also fits a broken recipe. Name the wrong text the page shows (visibleText).';
+  if (recipe.observed.newRow === false) return '`observed` {newRow: false} also fits a broken recipe. Run the same steps with tryOnPage, then name the wrong text the page shows (visibleText).';
   if ([401, 404, 405].includes(recipe.observed.status) && ![401, 404, 405].includes(recipe.correct.status) && recipe.steps.length === 1 && last.path?.match(/\/\d+/)) {
     return 'The item may simply not exist any more. Create it in an earlier api step and use {id} in the path.';
   }
@@ -150,14 +138,15 @@ export function recipeProblem(recipe) {
 
 // ---- Replay. ----
 
-async function replayOnce(env, recipe, launchBrowser) {
+/** What the page shows, as short text with long runs counted by code. */
+const describePage = async (page) => shorten(await page.locator('body').ariaSnapshot({ timeout: 2_000 })).slice(0, 2_500);
+
+/** Runs the steps in a fresh browser. `beforeLast` and `finish` get the helpers to look at the page. */
+async function runSteps(env, steps, launchBrowser, beforeLast, finish) {
   let browser;
   let page;
   let id;
   let last;
-  let rowsBefore = 0;
-  let textBefore;
-  const watched = recipe.correct.textChanges ?? recipe.observed.textSame;
   const log = [];
   const rows = () => page.getByRole('listitem').count();
   const rowsWith = (text) => page.getByRole('listitem').filter({ hasText: text }).count();
@@ -172,14 +161,14 @@ async function replayOnce(env, recipe, launchBrowser) {
     }
   };
   try {
-    for (const [i, step] of recipe.steps.entries()) {
+    for (const [i, step] of steps.entries()) {
       if (step.do === 'api') {
         if (step.path.includes('{id}') && id === undefined) throw new Error('{id} was used before an api step returned an id');
         const path = step.path.replaceAll('{id}', encodeURIComponent(String(id)));
         last = await callApi(env, { ...step, path });
         log.push(`${step.method} ${path} as ${step.asUser} -> HTTP ${last.status}${last.measured.length ? ` (${last.measured.join('; ')})` : ''}`);
         // A failed preparation step means the last step tests nothing.
-        if (i < recipe.steps.length - 1 && last.status >= 400) throw new Error(`preparation step ${i + 1} failed with HTTP ${last.status}`);
+        if (i < steps.length - 1 && last.status >= 400) throw new Error(`preparation step ${i + 1} failed with HTTP ${last.status}`);
         try {
           id = JSON.parse(last.text)?.id ?? id;
         } catch {
@@ -198,11 +187,9 @@ async function replayOnce(env, recipe, launchBrowser) {
         for (const done of ['requestfinished', 'requestfailed']) page.on(done, (q) => open.delete(q));
         await page.goto(env.appUrl, { waitUntil: 'networkidle', timeout: 15_000 });
       }
-      if (i === recipe.steps.length - 1) {
+      if (i === steps.length - 1) {
         await settle();
-        rowsBefore = await rows();
-        if (watched) textBefore = await textOf(watched);
-        if ('rowGone' in recipe.observed && !(await rowsWith(recipe.observed.rowGone))) throw new Error(`no row with "${recipe.observed.rowGone}" before the last step`);
+        await beforeLast({ rows, rowsWith, textOf });
       }
       const scope = step.inRow ? page.getByRole('listitem').filter({ hasText: step.inRow }).first() : page;
       if (step.do === 'select') {
@@ -220,6 +207,7 @@ async function replayOnce(env, recipe, launchBrowser) {
         let prompted = false;
         const onDialog = (dialog) => {
           prompted = true;
+          log.push(`the browser asked: "${dialog.message().slice(0, 100)}"`);
           return answer === undefined ? dialog.dismiss() : dialog.accept(answer);
         };
         page.once('dialog', onDialog);
@@ -228,9 +216,28 @@ async function replayOnce(env, recipe, launchBrowser) {
         if (answer !== undefined && !prompted) throw new Error(`"${step.button}" opened no prompt`);
         log.push(`click "${step.button}"${answer === undefined ? '' : ` and answer the prompt with ${describeText(answer)}`}`);
       }
-      if (i < recipe.steps.length - 1) await settle();
+      if (i < steps.length - 1) await settle();
     }
+    if (page) await settle();
+    return { ...(await finish({ page, last, rows, rowsWith, textOf })), log };
+  } catch (error) {
+    const shows = page ? await describePage(page).catch(() => undefined) : undefined;
+    return { error: String(error?.message ?? error).split('\n')[0].slice(0, 200), log, shows };
+  } finally {
+    await browser?.close();
+  }
+}
 
+function replayOnce(env, recipe, launchBrowser) {
+  let rowsBefore = 0;
+  let textBefore;
+  const watched = recipe.correct.textChanges ?? recipe.observed.textSame;
+  const beforeLast = async ({ rows, rowsWith, textOf }) => {
+    rowsBefore = await rows();
+    if (watched) textBefore = await textOf(watched);
+    if ('rowGone' in recipe.observed && !(await rowsWith(recipe.observed.rowGone))) throw new Error(`no row with "${recipe.observed.rowGone}" before the last step`);
+  };
+  return runSteps(env, recipe.steps, launchBrowser, beforeLast, async ({ page, last, rows, rowsWith, textOf }) => {
     const holds = async (check) => {
       if ('status' in check) return last.status === check.status;
       if ('newRow' in check) return (await rows()) > rowsBefore === check.newRow;
@@ -241,18 +248,33 @@ async function replayOnce(env, recipe, launchBrowser) {
       return 'visibleText' in check ? visible > 0 : visible === 0;
     };
     if (page) {
-      await settle();
       // The page may still be drawing: wait until the described wrong result appears, then look once more.
       const until = Date.now() + 2_000;
       while (Date.now() < until && !(await holds(recipe.observed))) await page.waitForTimeout(100);
       await page.waitForTimeout(200);
     }
-    return { correct: await holds(recipe.correct), observed: await holds(recipe.observed), log };
-  } catch (error) {
-    return { error: String(error?.message ?? error).split('\n')[0].slice(0, 200), log };
-  } finally {
-    await browser?.close();
-  }
+    const result = { correct: await holds(recipe.correct), observed: await holds(recipe.observed) };
+    // Neither or both: show the AI what the page really says, so it can fix the recipe.
+    return page && result.correct === result.observed ? { ...result, shows: await describePage(page) } : result;
+  });
+}
+
+/** Runs steps on the page once and says what happened. Looks only; judges nothing. */
+export async function tryOnPage(env, steps, launchBrowser = defaultBrowser) {
+  if (steps.at(-1).do === 'api') return { error: 'The last step must be on the page. For API calls use apiRequest.', log: [] };
+  let before = 0;
+  return runSteps(
+    env,
+    steps,
+    launchBrowser,
+    async ({ rows }) => {
+      before = await rows();
+    },
+    async ({ page, rows }) => {
+      await page.waitForTimeout(200);
+      return { rowsBefore: before, rowsAfter: await rows(), shows: await describePage(page) };
+    },
+  );
 }
 
 async function defaultBrowser() {

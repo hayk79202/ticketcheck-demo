@@ -4,7 +4,7 @@
 // Only bugs our own code repeated are called confirmed. Everything else stays visible, merged, below.
 import { existsSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { recipeTexts } from './proof.mjs';
+import { recipeInputs } from './text.mjs';
 
 const clean = (s, max = 160) => String(s).replace(/[\r\n|]+/g, ' ').replace(/[<>`]/g, '').replace(/@/g, '(at)').trim().slice(0, max);
 
@@ -42,18 +42,36 @@ export function mergeFindings(findings) {
   return groups;
 }
 
-const textKind = (value) => {
-  if (value.trim() === '') return value === '' ? 'empty' : 'only spaces';
-  if (value.length < 60) return value === value.trim() ? 'short' : 'short padded';
-  return value === value.trim() ? `${value.length}` : `${value.trim().length} padded`;
-};
+/** What is special about a text, or null for ordinary short text. Lengths are left out on purpose. */
+function oddity(text) {
+  if (text === '') return 'empty';
+  if (text.trim() === '') return 'only spaces';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return 'date';
+  if (text !== text.trim()) return 'padded';
+  return text.length > 60 ? 'long' : null;
+}
 
-/** Proofs of the same rule broken by the same kind of input are one bug, seen in several places. */
+/** Should the app have accepted the input? null when the recipe does not say. */
+function shouldAccept({ correct, observed, steps }) {
+  if ('status' in correct) return correct.status < 400;
+  if ('newRow' in correct) return correct.newRow;
+  if (observed.newRow === true) return false;
+  const sent = recipeInputs({ steps }).map((i) => i.text.trim()).filter(Boolean);
+  return 'visibleText' in correct && sent.includes(correct.visibleText) ? true : null;
+}
+
+/**
+ * Proofs with the same kind of odd input in the same field and the same mistake (wrongly accepted or
+ * wrongly refused) are one bug, whatever criterion number or length the AI wrote down.
+ */
 function bugKey({ recipe }) {
   const last = recipe.steps.at(-1);
-  const unusual = recipeTexts(recipe).map(textKind).filter((k) => k !== 'short');
-  if (recipe.criterion && unusual.length) return `${recipe.criterion}|${unusual.at(-1)}`;
-  return JSON.stringify([recipe.criterion, last.do, last.method, last.path, last.button, last.label, recipe.correct]);
+  const odd = recipeInputs(recipe)
+    .map(({ field, text }) => ({ field: field.toLowerCase().split(' ')[0], kind: oddity(text) }))
+    .filter((i) => i.kind);
+  const accept = shouldAccept(recipe);
+  if (odd.length && accept !== null) return JSON.stringify([odd.map((i) => `${i.field}: ${i.kind}`).sort(), accept]);
+  return JSON.stringify([last.do, last.method, last.path?.replace(/\/\d+/g, '/{id}'), last.button, last.label, recipe.correct]);
 }
 
 const place = ({ steps }) => {
@@ -105,6 +123,8 @@ export function toMarkdown(r) {
     lines.push(`${i + 1}. **${clean(recipe.title)}**${recipe.criterion ? ` (criterion ${recipe.criterion})` : ''}`);
     lines.push(`   - Expected: ${say(recipe.correct)}. Got: ${say(recipe.observed)}.`);
     lines.push(`   - Steps: ${replays[0].log.map((l) => clean(l)).join(' → ')}`);
+    const others = [...new Set(b.titles)].filter((t) => t !== recipe.title && !similar(t, recipe.title));
+    if (others.length) lines.push(`   - Also reported as: ${others.map((t) => clean(t)).join('; ')}`);
     if (b.places.size > 1) lines.push(`   - Confirmed in: ${[...b.places].map((p) => clean(p)).join('; ')}`);
   }
   if (r.unproven.length) {

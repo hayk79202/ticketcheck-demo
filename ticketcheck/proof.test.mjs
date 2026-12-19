@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { after, before, test } from 'node:test';
-import { describeText, makeText, prove, recipeProblem, recipeSchema, textSchema } from './proof.mjs';
+import { prove, recipeProblem, recipeSchema, textSchema } from './proof.mjs';
+import { describeText, makeText, shorten } from './text.mjs';
 import { buildReport, isNoise, mergeFindings, toMarkdown } from './bug-report.mjs';
 
 let server;
@@ -32,6 +33,7 @@ test('text is built to the exact length', () => {
   assert.equal(makeText({ length: 120, spacesBefore: 2, spacesAfter: 3 }).length, 125);
   assert.equal(describeText(makeText({ length: 120, spacesAfter: 3 })), '123 characters, 120 after trimming');
   assert.equal(describeText(makeText({ char: ' ', length: 5 })), '5 characters, only spaces');
+  assert.equal(shorten(`- text: ${'a'.repeat(120)} end`), '- text: [a x120] end');
   assert.equal(textSchema.safeParse('a'.repeat(61)).success, false);
 });
 
@@ -50,6 +52,11 @@ test('a failed preparation step or an unreachable app proves nothing', async () 
 test('a claim about one length cannot be proven with another', () => {
   assert.match(recipeProblem(recipe({ title: 'Exactly 10-character name rejected', steps: [post({ name: { length: 12 } })] })), /other lengths/);
   assert.equal(recipeProblem(recipe({ title: 'Name of 10 characters padded with 2 spaces rejected', steps: [post({ name: { length: 10, spacesAfter: 2 } })] })), null);
+});
+
+test('hand-typed long text cannot be the expected result', () => {
+  const steps = [{ do: 'fill', label: 'Name', text: { char: 'e', length: 10 } }];
+  assert.match(recipeProblem(recipe({ steps, correct: { visibleText: 'e'.repeat(127) }, observed: { visibleText: 'Too long' } })), /newRow/);
 });
 
 test('other hosts and non-API paths are refused', () => {
@@ -83,4 +90,23 @@ test('the report separates confirmed, unproven and rejected, and ignores old pro
   const r = buildReport({ run }, proofs);
   assert.deepEqual([r.confirmed.length, r.disproved.length, r.unproven.length], [1, 1, 1]);
   assert.match(toMarkdown(r), /\*\*1 confirmed bug\*\*/);
+});
+
+test('one bug under several criteria, lengths and users is one entry; different bugs stay apart', () => {
+  const at = '2026-01-01T00:00:05.000Z';
+  const step = (name, asUser = 'a', method = 'POST', path = '/api/items') => ({ do: 'api', method, path, asUser, ...(name === undefined ? {} : { body: { name } }) });
+  const proof = (title, criterion, steps, correct, observed) => ({ at, verdict: 'confirmed', replays: [{ log: [] }], recipe: { title, criterion, steps, correct: { status: correct }, observed: { status: observed } } });
+  const padded = (length) => ({ length, spacesBefore: 2, spacesAfter: 2 });
+  const count = (proofs) =>
+    buildReport({ run: { startedAt: '2026-01-01T00:00:00.000Z', finishedAt: '2026-01-01T00:01:00.000Z', explore: { ended: 'finished', findings: [] } } }, proofs).confirmed.length;
+  const same = [proof('Padded 120 rejected', 1, [step(padded(120))], 201, 400), proof('Padded name refused', 4, [step(padded(118), 'b')], 201, 400)];
+  assert.equal(count(same), 1);
+  const different = [
+    proof('Blank name accepted', 3, [step({ char: ' ', length: 3 })], 400, 201),
+    proof('Padded too long name accepted', 2, [step(padded(121))], 400, 201),
+    proof('Long name accepted', 2, [step({ length: 121 })], 400, 201),
+    proof('Anyone can delete', 2, [step('x'), step(undefined, 'b', 'DELETE', '/api/items/{id}')], 403, 204),
+    proof('Anyone can rename', 2, [step('x'), step('y', 'b', 'PATCH', '/api/items/{id}')], 403, 200),
+  ];
+  assert.equal(count([...same, ...different]), 6);
 });

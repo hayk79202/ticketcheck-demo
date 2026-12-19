@@ -2,7 +2,7 @@
 import { defineTool } from 'e2e/agent';
 import { tool } from 'ai';
 import { z } from 'zod';
-import { callApi, logProof, methodSchema, pathSchema, prove, recipeSchema, textSchema } from './proof.mjs';
+import { callApi, logProof, methodSchema, pathSchema, prove, recipeSchema, stepsSchema, textSchema, tryOnPage } from './proof.mjs';
 
 const NEXT = {
   confirmed: 'CONFIRMED. Report it once with report_finding, using the same title. Do not report it again.',
@@ -31,6 +31,22 @@ export function proofTools({ appUrl, users, usersHelp, cookieFor, logFile }) {
       }),
       { mutates: true },
     ),
+    tryOnPage: defineTool(
+      tool({
+        description:
+          'Try something on the page and see the result: code does the steps in a fresh browser with exact text lengths, answers browser prompts (promptText), and returns what the page shows. Use it for every page check with long, padded or whitespace-only text, and for buttons that open a prompt. It judges nothing: compare the result with the ticket yourself. Sign in first with a select step.',
+        inputSchema: z.object({ steps: stepsSchema(users) }),
+        execute: async ({ steps }) => {
+          const r = await tryOnPage(env, steps);
+          return [
+            r.error ? `A STEP FAILED (this is not a bug): ${r.error}` : `Done. List rows before the last step: ${r.rowsBefore}, after: ${r.rowsAfter}.`,
+            ...r.log,
+            ...(r.shows ? [`The page shows:\n${r.shows}`] : []),
+          ].join('\n');
+        },
+      }),
+      { mutates: true },
+    ),
     proveBug: defineTool(
       tool({
         description:
@@ -39,8 +55,8 @@ export function proofTools({ appUrl, users, usersHelp, cookieFor, logFile }) {
         execute: async (recipe) => {
           const result = await prove(env, recipe);
           logProof(logFile, recipe, result);
-          const steps = result.replays.at(-1)?.log.join('\n') ?? '';
-          return `${NEXT[result.verdict]}\nReason: ${result.reason}\n${steps}`;
+          const replay = result.replays.at(-1);
+          return [NEXT[result.verdict], `Reason: ${result.reason}`, ...(replay?.log ?? []), ...(replay?.shows ? [`The page shows:\n${replay.shows}`] : [])].join('\n');
         },
       }),
       { mutates: true },

@@ -74,9 +74,9 @@ const charter = [
   `Report a finding for every criterion that is not met and name the criterion number. Skip cosmetic issues.`,
   ...(mode === 'proof'
     ? [
-        `Never count characters or type long text yourself. For text over 60 characters, use apiRequest or proveBug with {char, length}; to check long text on the page, use proveBug with fill steps.`,
-        `Before report_finding, call proveBug. Report a bug only when it answers CONFIRMED, once, with the same title. Never report placeholders, guesses or the same bug twice.`,
-        `If a browser prompt blocks you (for example Rename), that is a limit of your browser, not a bug: use proveBug with promptText.`,
+        `Never count characters or type long text yourself. For text over 60 characters, use apiRequest or tryOnPage with {char, length}. Never type {char, length} into the page yourself: only these tools understand it.`,
+        `Check the page with tryOnPage, not by hand, when the text is long, padded or only spaces, or when a button opens a browser prompt (for example Rename).`,
+        `Call proveBug only when you saw something wrong, never to show that something works. Before report_finding, call proveBug. Report a bug only when it answers CONFIRMED, once, with the same title. Never report placeholders, guesses or the same bug twice.`,
       ]
     : []),
   `Acceptance criteria:`,
