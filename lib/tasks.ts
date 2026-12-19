@@ -1,6 +1,6 @@
 import type { User } from './users';
 
-export type Task = { id: number; title: string; due: string | null; done: boolean; ownerId: string };
+export type Task = { id: number; title: string; due: string | null; done: boolean; ownerId: string; note?: string };
 
 const g = globalThis as unknown as { __tasks?: Task[]; __nextId?: number };
 g.__tasks ??= [
@@ -15,6 +15,7 @@ export function nextId(): number {
 }
 
 export const TITLE_MAX = 80;
+export const NOTE_MAX = 200;
 
 /** Returns an error message, or null when the title is valid. */
 export function validateTitle(title: unknown): string | null {
@@ -50,4 +51,14 @@ export function search(list: Task[], q: string): Task[] {
 
 export function view(user: User, t: Task) {
   return { ...t, canEdit: canEdit(user, t), canDelete: canDelete(user, t) };
+}
+
+/** The note is optional; spaces around it are removed. */
+export function cleanNote(note: unknown): string {
+  return typeof note === 'string' ? note.trim().slice(0, NOTE_MAX) : '';
+}
+
+/** Returns an error message, or null when the note is valid. */
+export function validateNote(note: string): string | null {
+  return note.length > NOTE_MAX ? `Note must be at most ${NOTE_MAX} characters` : null;
 }
