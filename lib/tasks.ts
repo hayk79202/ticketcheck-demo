@@ -14,12 +14,12 @@ export function nextId(): number {
   return g.__nextId!++;
 }
 
-export const TITLE_MAX = 80;
+export const TITLE_MAX = 120;
 
 /** Returns an error message, or null when the title is valid. */
 export function validateTitle(title: unknown): string | null {
-  if (typeof title !== 'string' || title.trim().length === 0) return 'Title is required';
-  if (title.trim().length > TITLE_MAX) return `Title must be at most ${TITLE_MAX} characters`;
+  if (typeof title !== 'string' || title.length === 0) return 'Title is required';
+  if (title.length > TITLE_MAX) return `Title must be at most ${TITLE_MAX} characters`;
   return null;
 }
 
