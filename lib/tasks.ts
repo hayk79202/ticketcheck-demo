@@ -51,3 +51,11 @@ export function search(list: Task[], q: string): Task[] {
 export function view(user: User, t: Task) {
   return { ...t, canEdit: canEdit(user, t), canDelete: canDelete(user, t) };
 }
+
+/** Removes done tasks and returns how many were removed. */
+export function clearDone(): number {
+  const open = tasks.filter((t) => !t.done);
+  const removed = tasks.length - open.length;
+  tasks.splice(0, tasks.length, ...open);
+  return removed;
+}

@@ -76,6 +76,11 @@ export default function Home() {
     await load();
   }
 
+  async function clearDone() {
+    await fetch('/api/tasks', { method: 'DELETE' });
+    await load();
+  }
+
   useEffect(() => {
     if (userId) void load(q);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -103,6 +108,7 @@ export default function Home() {
           </form>
           {error && <p role="alert" style={{ color: 'crimson' }}>{error}</p>}
           <input aria-label="Search" placeholder="Search tasks" value={q} onChange={(e) => setQ(e.target.value)} />
+          <button onClick={() => void clearDone()}>Clear done</button>
           <ul>
             {tasks.map((t) => (
               <li key={t.id} style={{ margin: '0.5rem 0' }}>
