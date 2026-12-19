@@ -12,6 +12,7 @@ const USERS = [
 export default function Home() {
   const [userId, setUserId] = useState('');
   const [tasks, setTasks] = useState<Row[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [q, setQ] = useState('');
   const [title, setTitle] = useState('');
   const [due, setDue] = useState('');
@@ -22,11 +23,13 @@ export default function Home() {
     if (res.ok) {
       const data: Row[] = await res.json();
       setTasks(data);
+      setLoaded(true);
     }
   }
 
   async function signIn(id: string) {
     setUserId(id);
+    setLoaded(false);
     if (!id) return setTasks([]);
     await fetch('/api/session', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ userId: id }) });
     await load();
@@ -117,6 +120,7 @@ export default function Home() {
               </li>
             ))}
           </ul>
+          {loaded && tasks.length === 0 && <p>No tasks found</p>}
         </>
       )}
     </main>
