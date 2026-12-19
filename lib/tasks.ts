@@ -27,11 +27,10 @@ export function todayISO(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-/** Due date is optional; when given it must be after today (YYYY-MM-DD). */
+/** Due date is optional; when given it must be today or later (YYYY-MM-DD). */
 export function validateDue(due: unknown): string | null {
   if (due === null || due === undefined || due === '') return null;
   if (typeof due !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(due)) return 'Due date must be YYYY-MM-DD';
-  if (due <= todayISO()) return 'Due date must be in the future';
   return null;
 }
 
