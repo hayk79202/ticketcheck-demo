@@ -107,7 +107,7 @@ export default function Home() {
             {tasks.map((t) => (
               <li key={t.id} style={{ margin: '0.5rem 0' }}>
                 <label>
-                  <input type="checkbox" checked={t.done} onChange={() => void toggle(t)} />{' '}
+                  <input type="checkbox" checked={t.done} disabled={!t.canEdit} onChange={() => void toggle(t)} />{' '}
                   <span style={{ textDecoration: t.done ? 'line-through' : 'none' }}>{t.title}</span>
                 </label>
                 {t.due && <small> · due {t.due}</small>}
