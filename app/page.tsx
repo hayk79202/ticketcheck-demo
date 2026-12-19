@@ -76,6 +76,12 @@ export default function Home() {
     await load();
   }
 
+  async function copy(t: Row) {
+    const res = await fetch(`/api/tasks/${t.id}/copy`, { method: 'POST' });
+    if (!res.ok) return setError((await res.json()).error ?? 'Something went wrong');
+    await load();
+  }
+
   useEffect(() => {
     if (userId) void load(q);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -112,6 +118,7 @@ export default function Home() {
                 </label>
                 {t.due && <small> · due {t.due}</small>}
                 <small> · owner {t.ownerId}</small>
+                <button onClick={() => void copy(t)} style={{ marginLeft: 8 }}>Copy</button>
                 {t.canEdit && <button onClick={() => void rename(t)} style={{ marginLeft: 8 }}>Rename</button>}
                 {t.canDelete && <button onClick={() => void remove(t)} style={{ marginLeft: 8 }}>Delete</button>}
               </li>
