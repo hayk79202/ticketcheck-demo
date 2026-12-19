@@ -51,3 +51,9 @@ export function search(list: Task[], q: string): Task[] {
 export function view(user: User, t: Task) {
   return { ...t, canEdit: canEdit(user, t), canDelete: canDelete(user, t) };
 }
+
+/** Open tasks must have different titles. */
+export function duplicateTitle(title: string): string | null {
+  const wanted = title.trim().toLowerCase();
+  return tasks.some((t) => t.title.toLowerCase() === wanted) ? 'A task with this title already exists' : null;
+}
