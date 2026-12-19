@@ -1,10 +1,14 @@
 // node --test "ticketcheck/*.test.mjs"
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { MockLanguageModelV4 } from 'ai/test';
 import { chromium } from 'playwright-core';
-import { prove, tryOnPage, recipeProblem, recipeSchema, textSchema } from './proof.mjs';
+import { fillStep, prove, tryOnPage, recipeProblem, recipeSchema, textSchema } from './proof.mjs';
+import { loadApp } from './app.mjs';
 import { conclude, proveFindings, ticketOf } from './prove-findings.mjs';
 import { dateText, describeText, makeText, shorten } from './text.mjs';
 import { buildReport, isNoise, mergeFindings, toMarkdown } from './bug-report.mjs';
@@ -26,7 +30,9 @@ before(async () => {
         <button onclick="document.querySelector('li').textContent = prompt('New name') ?? 'cancelled'">Rename</button>
         <button onclick="document.querySelector('[role=alert]').textContent = 'No'">Add</button></main>`);
     }
-    if (url.pathname === '/api/flaky') res.statusCode = ++calls % 2 ? 500 : 200;
+    if (url.pathname === '/api/owners') body = { items: [{ id: 1, name: 'Seed', by: 'owner cara' }, { id: 2, name: 'Copy "1"', by: 'owner ben' }] };
+    else if (url.pathname === '/api/cut') body = { id: 7, name: name.slice(0, 20) };
+    else if (url.pathname === '/api/flaky') res.statusCode = ++calls % 2 ? 500 : 200;
     else if (url.pathname === '/api/items' && req.method === 'GET') body = [{ id: 1, name: 'Big box' }].filter((i) => i.name.startsWith(url.searchParams.get('q') ?? ''));
     else if (url.pathname === '/api/lazy') body = { id: 7, name: 'old name' };
     else if (url.pathname === '/api/items') res.statusCode = name.length > 10 ? 400 : 201;
@@ -34,7 +40,7 @@ before(async () => {
     res.end(JSON.stringify(body));
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  env = { appUrl: `http://127.0.0.1:${server.address().port}`, cookieFor: (u) => `user=${u}`, ticket: 'Names up to 10 characters. Otherwise show "Name is too long". Others get a 403 error.' };
+  env = { appUrl: `http://127.0.0.1:${server.address().port}`, headersFor: async (_, u) => ({ cookie: `user=${u}` }), ticket: 'Names up to 10 characters. Otherwise show "Name is too long". Others get a 403 error.' };
 });
 after(() => server.close());
 
@@ -72,6 +78,20 @@ test('lists: a missing item is a bug only when it is known to exist', async () =
   assert.equal(await verdict({ steps: [get('/api/items?q=box')], expected: { is: 'listed', text: 'Big box' } }), 'confirmed');
   assert.equal(await verdict({ steps: [get('/api/items?q=Big')], expected: { is: 'listed', text: 'Big box' } }), 'asExpected');
   assert.equal(await verdict({ steps: [get('/api/items?q=box')], expected: { is: 'listed', text: 'Big bax' } }), 'invalid');
+});
+
+test('a text is checked inside one row, not anywhere in the list', async () => {
+  const steps = [post({ name: 'x' }), get('/api/owners')];
+  const listed = (text, inRow) => ({ steps, expected: { is: 'listed', text, inRow } });
+  assert.equal(await verdict(listed('owner cara')), 'asExpected');
+  assert.equal(await verdict(listed('owner cara', 'Copy "1"')), 'confirmed');
+  assert.equal(await verdict(listed('owner ben', 'Copy "1"')), 'asExpected');
+  assert.equal(await verdict(listed('owned by cara', 'Copy "1"')), 'invalid'); // guessed wording
+  assert.equal(await verdict(listed('owner cara', 'Nobody')), 'invalid'); // no such row
+});
+
+test('a long text that was cut off counts as accepted', async () => {
+  assert.equal(await verdict({ steps: [post({ name: { length: 30 } }, '/api/cut')], expected: { is: 'refused' } }), 'confirmed');
 });
 
 test('a failed preparation step, a missing item or an unreachable app proves nothing', async () => {
@@ -256,6 +276,107 @@ test('one bug under several criteria, lengths and users is one entry; different 
     proof('Anyone can rename', 2, [step('x'), step('y', 'b', 'PATCH', '/api/items/{id}')], 'refused'),
   ];
   assert.equal(count([...same, ...different]), 6);
+});
+
+test('parts that stopped early are shown', () => {
+  const r = report([]);
+  r.run.explore.steps = [{ title: 'Basics', status: 'passed' }, { title: 'Long padding', status: 'exhausted' }];
+  assert.match(toMarkdown(buildReport(r, { results: [] })), /Not fully tested \(1\)[\s\S]*Long padding \(too many actions\)/);
+});
+
+// ---- A small app like a real one: sign-in with a password and a token, own ids, rows without list items. ----
+
+const realApp = async (t) => {
+  const sessions = new Map();
+  let tasks = [];
+  const site = createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const url = new URL(req.url, 'http://x');
+    const user = sessions.get(/sid=(\w+)/.exec(req.headers.cookie ?? '')?.[1]);
+    const send = (status, body) => (res.writeHead(status, { 'content-type': 'application/json' }), res.end(JSON.stringify(body)));
+    if (url.pathname === '/api/login') {
+      const { email, password } = JSON.parse(raw);
+      if (password !== 'secret-1') return send(401, {});
+      const sid = `s${sessions.size}`;
+      sessions.set(sid, email);
+      res.setHeader('set-cookie', [`sid=${sid}; HttpOnly; Path=/`]);
+      return send(200, {});
+    }
+    if (url.pathname.startsWith('/api/') && !user) return send(401, {});
+    if (url.pathname === '/api/token') return send(200, { token: 'tok' });
+    if (req.method !== 'GET' && req.headers['x-token'] !== 'tok') return send(403, {});
+    if (url.pathname === '/api/tasks' && req.method === 'POST') {
+      const task = { id: tasks.length + 1, uid: `u-${tasks.length + 1}`, ...JSON.parse(raw) };
+      tasks.push(task);
+      return send(201, task);
+    }
+    if (url.pathname === '/api/tasks') return send(200, { total: tasks.length, tasks });
+    if (url.pathname.startsWith('/api/')) return send(404, {});
+    res.setHeader('content-type', 'text/html');
+    const shown = tasks.filter((x) => url.pathname === '/' || url.pathname === `/task/${x.uid}`);
+    res.end(`<main><p>Signed in as ${user ?? 'nobody'}</p><input placeholder="Quick add" onkeydown="if (event.key === 'Enter') document.querySelector('#msg').textContent = 'Added ' + this.value">
+      <p id="msg"></p><a href="/about">About (2)</a><div role="option" onclick="document.querySelector('#msg').textContent = 'Picked'">Home area</div>
+      ${shown.map((x) => `<div class="row"><div role="button"><b>${x.name}</b> <i title="Owner ${x.owner ?? 'Unknown'}">o</i><button>Mark</button></div></div>`).join('')}</main>`);
+  });
+  await new Promise((r) => site.listen(0, '127.0.0.1', r));
+  t.after(() => site.close());
+  const dir = mkdtempSync(join(tmpdir(), 'ticketcheck-'));
+  t.after(() => rmSync(dir, { recursive: true }));
+  process.env.TEST_PASSWORD = 'secret-1';
+  writeFileSync(join(dir, 'app.json'), JSON.stringify({
+    appUrl: `http://127.0.0.1:${site.address().port}`,
+    users: { a: { email: 'a@example.com', password: '$TEST_PASSWORD' }, b: { email: 'b@example.com', password: 'wrong' } },
+    usersHelp: 'a and b',
+    signIn: { path: '/api/login', body: { email: '{email}', password: '{password}' }, token: { path: '/api/token', field: 'token', header: 'x-token' } },
+    rows: '.row',
+    ignoreInRows: 'button',
+    start: ['{settings}/start.mjs', '{dir}', '{port}'],
+  }));
+  return { ...loadApp(join(dir, 'app.json')), ticket: 'Every task shows its owner. Blocked tasks say "Blocked".', reset: () => (tasks = []) };
+};
+
+test('an app with a password, a token and its own ids', async (t) => {
+  const real = await realApp(t);
+  const options = { signIn: !!real.pageCookies };
+  const task = (name, saveAs) => ({ do: 'api', method: 'POST', path: '/api/tasks', asUser: 'a', body: { name }, saveAs });
+  const signIn = { do: 'signIn', asUser: 'a' };
+  const check = async (steps, expected) => {
+    real.reset();
+    const parsed = recipeSchema(real.users, options).parse({ criterion: 1, steps, expected });
+    const r = await prove(real, 'A task is wrong', parsed);
+    return `${r.verdict}: ${r.verdict === 'invalid' ? r.reason : r.replays[0].saw}`;
+  };
+  // Another page of the app, found by the id from an API answer; a row that is not a list item.
+  const open = { do: 'open', path: '/task/{t.uid}' };
+  assert.match(await check([task('First', 't'), signIn, open], { is: 'listed', text: 'First' }), /^asExpected/);
+  assert.match(await check([task('First', 't'), signIn, open], { is: 'listed', text: 'Blocked', inRow: 'First' }), /^confirmed: a row with "First" does not contain "Blocked"/);
+  // Tooltips count, names of buttons in a row do not.
+  assert.match(await check([task('First', 't'), signIn, open], { is: 'notShown', text: 'Owner Unknown' }), /^confirmed: the page shows "Owner Unknown"/);
+  assert.match(await check([task('First', 't'), signIn, open], { is: 'notListed', text: 'Mark' }), /^asExpected/);
+  // A word that is only on a button, or a row that is not on this page, is not a bug.
+  assert.match(await check([task('First', 't'), signIn, open], { is: 'listed', text: 'Mark', inRow: 'First' }), /^invalid: .*only in a button/);
+  assert.match(await check([task('First', 't'), signIn, { do: 'open', path: '/about' }], { is: 'listed', text: 'Blocked', inRow: 'First' }), /^invalid: no row on this page/);
+  // Keys, links and menu options.
+  const type = { do: 'fill', label: 'Quick add', text: 'milk' };
+  assert.match(await check([signIn, type, { do: 'press', key: 'Enter' }], { is: 'shown', text: 'Added milk' }), /^asExpected/);
+  assert.match(await check([signIn, { do: 'click', button: 'Home area' }], { is: 'shown', text: 'Picked' }), /^asExpected/);
+  assert.match(await check([signIn, { do: 'click', button: 'About' }], { is: 'shown', text: 'a@example.com' }), /^asExpected/);
+  // Guessed wording, an unknown name and another website prove nothing.
+  assert.match(await check([signIn], { is: 'shown', text: 'No such words' }), /^invalid: .*wrong wording/);
+  assert.match(await check([signIn, { do: 'open', path: '/task/{x.uid}' }], { is: 'shown', text: 'First' }), /^invalid: .*no earlier api step has saveAs "x"/);
+  assert.match(await check([task('First', 't'), signIn, { do: 'open', path: '/task/{t.key}' }], { is: 'shown', text: 'First' }), /^invalid: .*It has: id, uid, name/);
+  assert.equal(recipeSchema(real.users, options).safeParse({ criterion: 1, steps: [{ do: 'open', path: '//evil.example' }], expected: { is: 'shown', text: 'x' } }).success, false);
+  assert.equal(recipeSchema(real.users).safeParse({ criterion: 1, steps: [signIn], expected: { is: 'shown', text: 'x' } }).success, false);
+  // A user who cannot sign in is never a bug.
+  assert.match(await check([{ do: 'signIn', asUser: 'b' }], { is: 'shown', text: 'Blocked' }), /^invalid: the test user could not sign in/);
+});
+
+test('saved answers fill paths, bodies and texts', () => {
+  const saved = { p: { id: 4, uid: 'a/b', area: { name: 'Home' } } };
+  assert.deepEqual(fillStep({ do: 'api', path: '/api/x/{p.uid}', body: { project_id: '{p.id}', note: 'in {p.area.name}', n: 1 } }, saved), { do: 'api', path: '/api/x/a%2Fb', body: { project_id: 4, note: 'in Home', n: 1 } });
+  assert.deepEqual(fillStep({ do: 'fill', label: 'X', text: '{p.id}' }, saved), { do: 'fill', label: 'X', text: '4' });
+  assert.deepEqual(fillStep({ do: 'api', path: '/api/x/{id}', body: { t: '{not a name}' } }, saved), { do: 'api', path: '/api/x/{id}', body: { t: '{not a name}' } });
 });
 
 test('only the ticket part of the goal is used as the ticket', () => {

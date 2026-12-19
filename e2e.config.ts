@@ -4,17 +4,15 @@ import { surfaceOf, web } from '@e2e-dev/web/engine';
 import { anthropic } from '@ai-sdk/anthropic';
 import { tool } from 'ai';
 import { z } from 'zod';
-import { readFileSync, existsSync } from 'node:fs';
 import { APP } from './ticketcheck/app.mjs';
 import { proofTools } from './ticketcheck/tools.mjs';
 
-const APP_URL = process.env.APP_URL ?? 'http://127.0.0.1:3000';
+const APP_URL = APP.appUrl;
 const MODE = process.env.QA_MODE ?? 'plain'; // plain | ticket | charter | proof
 
 // Team context: product vocabulary and rules the agent should know.
 // Only the charter and proof modes get it: plain mode is what a team gets by installing e2e on its own.
-const context =
-  (MODE === 'charter' || MODE === 'proof') && existsSync('ticketcheck/context.md') ? readFileSync('ticketcheck/context.md', 'utf8') : '';
+const context = MODE === 'charter' || MODE === 'proof' ? APP.context : '';
 
 // TicketCheck layer: lets the agent probe the app's own API as a given test user,
 // so it can catch rules the UI hides but the API doesn't enforce.
@@ -62,9 +60,11 @@ export default {
         url: APP_URL,
         // Production build, not `npm run dev`: a dev server is still compiling when the agent
         // starts clicking, so the page looks dead to it. CI runs `npm run build` first.
+        // APP_DIR: a built copy of the app somewhere else, started as ticketcheck/app.json says.
         command: {
-          executable: 'npm',
-          args: ['run', process.env.CI ? 'start' : 'dev'],
+          ...(process.env.APP_DIR
+            ? { executable: process.execPath, args: APP.startArgs(process.env.APP_DIR, Number(new URL(APP_URL).port)) }
+            : { executable: 'npm', args: ['run', process.env.CI ? 'start' : 'dev'] }),
           reuseExisting: true,
           log: '.e2e/logs/app.log',
         },

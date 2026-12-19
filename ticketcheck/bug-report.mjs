@@ -64,7 +64,9 @@ function shouldAccept({ expected, steps }) {
   // A missing error message and the accepted input behind it are the same bug.
   if (expected.is === 'refused' || expected.is === 'message') return false;
   const sent = recipeInputs({ steps }).map((i) => i.text.trim()).filter(Boolean);
-  return expected.is === 'listed' && steps.at(-1).do === 'click' && sent.includes(makeText(expected.text).trim()) ? true : null;
+  const own = expected.text !== undefined && sent.includes(makeText(expected.text).trim());
+  if (expected.is === 'notListed' && own) return false;
+  return expected.is === 'listed' && steps.at(-1).do === 'click' && own ? true : null;
 }
 
 /**
@@ -79,21 +81,25 @@ function bugKey({ recipe, old }) {
     .filter((i) => i.kind);
   const accept = shouldAccept(recipe);
   if (odd.length && accept !== null) return JSON.stringify([odd.map((i) => `${i.field}: ${i.kind}`).sort(), accept, before]);
-  return JSON.stringify([last.do, last.method, last.path?.replace(/\?.*$/, '').replace(/\/\d+/g, '/{id}'), last.button, last.label, recipe.expected.is, before]);
+  return JSON.stringify([last.do, last.method, last.path?.replace(/\?.*$/, '').replace(/\/\d+/g, '/{id}'), last.button, last.label, ...(last.do === 'api' || !recipe.expected.text ? [] : [makeText(recipe.expected.text)]), recipe.expected.is, before]);
 }
 
 const place = ({ steps }) => {
   const last = steps.at(-1);
   if (last.do === 'api') return `API ${last.method} ${last.path.replace(/\/\d+/g, '/{id}')} as ${last.asUser}`;
-  return `page: ${last.button ?? last.label ?? 'checkbox'}`;
+  return `page: ${last.button ?? last.label ?? last.path ?? last.key ?? (last.do === 'signIn' ? 'first page' : 'checkbox')}`;
 };
 
-const say = ({ is, text, status, label, change }) =>
+const whereIn = (inRow) => (inRow ? `a row with "${clean(inRow, 60)}"` : 'the list');
+
+const say = ({ is, text, status, label, change, inRow }) =>
   ({
     accepted: () => 'it is accepted',
     refused: () => `it is refused${status ? ` (${status})` : ''}`,
-    listed: () => `"${clean(shorten(makeText(text)), 80)}" is in the list`,
-    notListed: () => `"${clean(shorten(makeText(text)), 80)}" is not in the list`,
+    listed: () => `"${clean(shorten(makeText(text)), 80)}" is in ${whereIn(inRow)}`,
+    notListed: () => `"${clean(shorten(makeText(text)), 80)}" is not in ${whereIn(inRow)}`,
+    shown: () => `"${clean(shorten(makeText(text)), 80)}" is on the page`,
+    notShown: () => `"${clean(shorten(makeText(text)), 80)}" is not on the page`,
     message: () => `the message "${clean(text, 80)}" is shown`,
     counter: () => `the number after "${clean(label, 60)}" changes by ${change}`,
   })[is]();
@@ -124,6 +130,7 @@ export function buildReport(report, proofs) {
     notSeen: results.filter((r) => r.verdict === 'notSeen'),
     noise: all.length - real.length,
     ended: explore?.ended,
+    unfinished: (explore?.steps ?? []).filter((s) => s.status !== 'passed'),
   };
 }
 
@@ -165,6 +172,10 @@ export function toMarkdown(r) {
     // Never "the app is fine": we only know what this one check did.
     lines.push('', `**Not seen again (${r.notSeen.length})**: one check did not show the problem. Look at what was checked before you ignore it.`);
     for (const g of r.notSeen) lines.push(`- ${clean(g.title)}`, `   - Checked that ${say(g.proof.recipe.expected)}, and that is what happened: ${stepsOf(g.proof)}`);
+  }
+  if (r.unfinished.length) {
+    lines.push('', `**Not fully tested (${r.unfinished.length})**: these parts stopped early, so problems there may be missing.`);
+    for (const s of r.unfinished) lines.push(`- ${clean(s.title)} (${s.status === 'exhausted' ? 'too many actions' : clean(s.status)})`);
   }
   if (r.noise) lines.push('', `${r.noise} empty or withdrawn ${r.noise === 1 ? 'report was' : 'reports were'} removed.`);
   lines.push('', 'This is a first pass and does not replace your testing.');

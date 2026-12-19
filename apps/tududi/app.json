@@ -1,0 +1,15 @@
+{
+  "appUrl": "http://127.0.0.1:3310",
+  "users": {
+    "ana": { "email": "ana@example.com", "password": "$TEST_PASSWORD" },
+    "ben": { "email": "ben@example.com", "password": "$TEST_PASSWORD" }
+  },
+  "usersHelp": "ana is an admin; ben is a normal user",
+  "signIn": {
+    "path": "/api/login",
+    "body": { "email": "{email}", "password": "{password}" },
+    "token": { "path": "/api/csrf-token", "field": "csrfToken", "header": "x-csrf-token" }
+  },
+  "rows": "div.group[role=button], li",
+  "start": ["{settings}/start.mjs", "{dir}", "{port}"]
+}
