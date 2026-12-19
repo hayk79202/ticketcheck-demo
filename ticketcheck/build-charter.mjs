@@ -9,13 +9,14 @@
 // untrusted input to a model that runs with an AI key). Links, images and HTML are stripped.
 
 import { readFileSync } from 'node:fs';
-import { dateText } from './text.mjs';
+import { dateText, TICKET_START } from './text.mjs';
 
 const mode = ['ticket', 'proof'].includes(process.argv[2]) ? process.argv[2] : 'charter';
 const body = process.env.PR_BODY ?? '';
 const repo = process.env.GITHUB_REPOSITORY;
 const token = process.env.GH_TOKEN;
 const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+const MAX_DESCRIPTION = 3_000; // sent with every AI call
 const MAX_CRITERIA = 6; // keeps the charter inside the step budget (--max-steps)
 
 const clean = (s) =>
@@ -23,6 +24,7 @@ const clean = (s) =>
     .replace(/!\[[^\]]*\]\([^)]*\)/g, '') // images
     .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1') // links -> text
     .replace(/https?:\/\/\S+/g, '[link removed]')
+    .replace(/\/<([\w -]+)>/g, '/{$1}') // /api/task/<uid> is a placeholder, not HTML
     .replace(/<[^>]*>/g, '') // HTML
     .replace(/[`]/g, '');
 const fromFile = (file) => {
@@ -78,6 +80,14 @@ if (criteria.length === 0) {
   console.error(`The ticket ${name} has no acceptance criteria.`);
   process.exit(5);
 }
+// Everything else the ticket says: how it should behave, names of API fields, what is not included.
+const isCriterion = (line) => criteria.includes(line.replace(/^\s*[-*]\s*(\[[ xX]\]\s+)?/, '').trim());
+const description = lines
+  .filter((l) => !isCriterion(l) && !/^\s*#*\s*acceptance criteria\W*$/i.test(l))
+  .join('\n')
+  .replaceAll(TICKET_START, '')
+  .replace(/\n{3,}/g, '\n\n')
+  .trim();
 const extra = criteria.length - MAX_CRITERIA;
 criteria = criteria.slice(0, MAX_CRITERIA).map((c) => c.slice(0, 300));
 
@@ -87,6 +97,8 @@ const charter = [
   `For each acceptance criterion, pick the 1-2 checks most likely to break it: a boundary value (exactly at, just below, just above a limit), an empty or whitespace-only value, an invalid or past value, a state change (does the screen update after the action?), or a permission check for each user role.`,
   `Where the UI hides an action, also check that the API refuses it, using the apiRequest tool as each user role.`,
   `Report a finding for every criterion that is not met and name the criterion number. Skip cosmetic issues.`,
+  `First check every criterion once. Then check it in the other places: when a rule is about something an item shows, look at the same item on every page that shows it (each list, the item's own page, the page of the thing it belongs to, start page, search), and again after a reload and after each change of state.`,
+  `The rest of the ticket counts too: report what contradicts its description. Do not spend steps on things the ticket does not mention, and do not test what it says is not included.`,
   ...(mode === 'proof'
     ? [
         `Today is ${dateText()} (UTC). For dates in tools use {daysFromToday: 0} for today, -1 for yesterday, 1 for tomorrow.`,
@@ -95,6 +107,8 @@ const charter = [
         `Report each problem once, with report_finding, as soon as you have seen it. Give the exact user, texts and steps: another tester repeats every report from your words alone. Never report guesses, placeholders or things that work.`,
       ]
     : []),
+  TICKET_START,
+  ...(description ? [`Description:`, description.length > MAX_DESCRIPTION ? `${description.slice(0, MAX_DESCRIPTION)} (the description is longer)` : description, ``] : []),
   `Acceptance criteria:`,
   ...criteria.map((c, i) => `${i + 1}. ${c}`),
   ...(extra > 0 ? [`(${extra} more criteria were left out to fit the step budget; mark them NOT VERIFIED.)`] : []),

@@ -57,7 +57,8 @@ jobs:
           if [ "$QA_MODE" = "plain" ]; then
             npx e2e explore --changed-since "$BASE_REF" --max-steps 20 --reporter list,json,markdown --output ".e2e-$QA_MODE"
           else
-            npx e2e explore "$(cat goal.txt)" --changed-since "$BASE_REF" --max-steps 20 --reporter list,json,markdown --output ".e2e-$QA_MODE"
+            if [ "$QA_MODE" = "charter" ]; then export GOAL_FILE=goal.txt; fi # the full text goes into the context
+            npx e2e explore "$(if [ "$QA_MODE" = "charter" ]; then head -n 1 goal.txt; else head -c 1900 goal.txt; fi)" --changed-since "$BASE_REF" --max-steps 20 --reporter list,json,markdown --output ".e2e-$QA_MODE"
           fi
       - name: Upload evidence
         if: ${{ !cancelled() }}

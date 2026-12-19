@@ -9,7 +9,9 @@ import { MockLanguageModelV4 } from 'ai/test';
 import { chromium } from 'playwright-core';
 import { fillStep, prove, tryOnPage, recipeProblem, recipeSchema, textSchema } from './proof.mjs';
 import { loadApp } from './app.mjs';
-import { conclude, proveFindings, ticketOf } from './prove-findings.mjs';
+import { compactJson, newPart } from './text.mjs';
+import { proofTools } from './tools.mjs';
+import { acceptedCalls, conclude, proveFindings, ticketOf } from './prove-findings.mjs';
 import { dateText, describeText, makeText, shorten } from './text.mjs';
 import { buildReport, isNoise, mergeFindings, toMarkdown } from './bug-report.mjs';
 
@@ -40,7 +42,7 @@ before(async () => {
     res.end(JSON.stringify(body));
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  env = { appUrl: `http://127.0.0.1:${server.address().port}`, headersFor: async (_, u) => ({ cookie: `user=${u}` }), ticket: 'Names up to 10 characters. Otherwise show "Name is too long". Others get a 403 error.' };
+  env = { patience: 500, appUrl: `http://127.0.0.1:${server.address().port}`, headersFor: async (_, u) => ({ cookie: `user=${u}` }), ticket: 'Names up to 10 characters. Otherwise show "Name is too long". Others get a 403 error.' };
 });
 after(() => server.close());
 
@@ -179,6 +181,10 @@ test('turning the expectation around after a pass is not proof', () => {
   assert.equal(conclude([check('asExpected'), check('confirmed', { steps: [post({ name: { length: 11 } })] })]).verdict, 'confirmed');
   assert.equal(conclude([check('asExpected')]).verdict, 'notSeen');
   assert.equal(conclude([check('invalid')]).verdict, 'unproven');
+  // Could not repeat it, then checked something easier: the report must not be pushed down.
+  assert.equal(conclude([check('invalid'), check('asExpected', { steps: [post({ name: 'b' }, '/api/other')] })]).verdict, 'unproven');
+  // The same check with corrected preparation still counts.
+  assert.equal(conclude([check('invalid', { steps: [post({ nme: 'b' }), post({ name: 'c' })] }), check('asExpected', { steps: [post({ name: 'b' }), post({ name: 'c' })] })]).verdict, 'notSeen');
   assert.equal(conclude([]).verdict, 'unproven');
   assert.equal(conclude([], 'not in the ticket').verdict, 'outside');
   assert.equal(conclude([check('asExpected')], 'not in the ticket').verdict, 'outside');
@@ -209,7 +215,7 @@ test('checks per report are limited, wrong recipes can be fixed, and a broken AI
   const good = recipe({ steps: [get('/api/items?q=box')], expected: { is: 'listed', text: 'Big box' } });
   assert.equal((await run([callCheck(bad), callCheck(good)], [finding('Search misses the middle')])).out.results[0].verdict, 'confirmed');
   const endless = await run([callCheck(bad)], [finding('Search misses the middle')]);
-  assert.equal(endless.out.results[0].checks.length, 4);
+  assert.equal(endless.out.results[0].checks.length, 5);
   assert.equal(endless.out.results[0].verdict, 'unproven');
   const broken = (await run([new Error('no credit')], [finding('Search misses the middle')])).out;
   assert.equal(broken.results[0].failed, true);
@@ -333,7 +339,7 @@ const realApp = async (t) => {
     ignoreInRows: 'button',
     start: ['{settings}/start.mjs', '{dir}', '{port}'],
   }));
-  return { ...loadApp(join(dir, 'app.json')), ticket: 'Every task shows its owner. Blocked tasks say "Blocked".', reset: () => (tasks = []) };
+  return { ...loadApp(join(dir, 'app.json')), patience: 500, ticket: 'Every task shows its owner. Blocked tasks say "Blocked".', reset: () => (tasks = []) };
 };
 
 test('an app with a password, a token and its own ids', async (t) => {
@@ -379,6 +385,44 @@ test('saved answers fill paths, bodies and texts', () => {
   assert.deepEqual(fillStep({ do: 'api', path: '/api/x/{id}', body: { t: '{not a name}' } }, saved), { do: 'api', path: '/api/x/{id}', body: { t: '{not a name}' } });
 });
 
+test('answers for the AI are short but say what was left out', () => {
+  assert.equal(compactJson('{"a":1,"b":null,"c":[],"d":false,"e":0}'), '{"a":1,"d":false,"e":0}\n(fields that are null, "", [] or {} are left out)');
+  assert.equal(compactJson('oops'), 'oops');
+  const page = (number, middle) => ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', number, 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', ...middle].join('\n');
+  const same = '(6 lines here are the same as in the last full page text above)';
+  assert.equal(newPart(undefined, page('1', ['x'])), page('1', ['x']));
+  assert.equal(newPart(page('1', ['x']), page('2', ['y', 'x'])), [same, '2', same, 'y', 'x'].join('\n'));
+});
+
+test('a page text is only shortened when the AI can still see the full one', async () => {
+  const { chromium } = await import('playwright-core');
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    await page.route('**/*', (route) => route.fulfill({ contentType: 'text/html', body: `<body>${[1, 2, 3, 4, 5, 6, 7].map((n) => `<h2>Menu ${n}</h2>`).join('')}<button>Go</button></body>` }));
+    await page.goto(env.appUrl);
+    const { tryOnPage } = proofTools({ ...env, users: ['a'], usersHelp: 'a user' }, () => page);
+    const call = (messages) => (tryOnPage.execute ?? tryOnPage.tool.execute)({ steps: [{ do: 'click', button: 'Go' }] }, { messages });
+    const first = await call([]);
+    assert.match(first, /Menu 7/);
+    const seen = [{ role: 'tool', content: [{ type: 'tool-result', output: { type: 'text', value: first } }] }];
+    assert.match(await call(seen), /same as in the last full page text/);
+    // A new step starts without earlier answers.
+    assert.match(await call([]), /Menu 7/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('calls the app accepted are passed on without ids', () => {
+  const turns = [
+    { calls: ['apiRequest({"method":"POST","path":"/api/task/ab12cd34ef56/links","asUser":"a","body":{"wrong":1}})', 'apiRequest({"method":"POST","path":"/api/task/ab12cd34ef56/links","asUser":"a","body":{"target":"x"}})'], outcome: '[apiRequest] HTTP 400\nno\n[apiRequest] HTTP 201\nok' },
+    { calls: ['apiRequest({"method":"DELETE","path":"/api/links/7","asUser":"a"})'], outcome: '[apiRequest] HTTP 204\n' },
+    { calls: ['apiRequest({"method":"POST","path":"/api/cut'], outcome: '[apiRequest] HTTP 201' },
+  ];
+  assert.deepEqual(acceptedCalls({ run: { results: [{ attempts: [{ steps: [{ turns }] }] }] } }), ['POST /api/task/{uid}/links with {"target":"x"}', 'DELETE /api/links/{id}']);
+});
+
 test('only the ticket part of the goal is used as the ticket', () => {
-  assert.equal(ticketOf('Use at most 60 characters.\nAcceptance criteria:\n1. Names work'), 'Acceptance criteria:\n1. Names work');
+  assert.equal(ticketOf('Use at most 60 characters.\n=== TICKET ===\nAcceptance criteria:\n1. Names work'), 'Acceptance criteria:\n1. Names work');
 });

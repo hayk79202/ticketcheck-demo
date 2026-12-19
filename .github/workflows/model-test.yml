@@ -69,11 +69,12 @@ jobs:
       - name: Explore with the chosen model
         env:
           QA_MODE: proof
+          GOAL_FILE: goal.txt
           E2E_MODEL: ${{ inputs.model }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         # A failing exit code can simply mean "bugs found", so the summary job reads the report instead.
         continue-on-error: true
-        run: npx e2e explore "$(cat goal.txt)" --changed-since origin/main --max-steps 20 --reporter list,json,markdown --output .e2e-model
+        run: npx e2e explore "$(head -n 1 goal.txt)" --changed-since origin/main --max-steps 20 --timeout 900000 --reporter list,json,markdown --output .e2e-model
       - name: Build the old version to compare with
         if: ${{ !cancelled() }}
         # Without it the report says that nothing was compared.

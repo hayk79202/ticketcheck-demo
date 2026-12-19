@@ -138,7 +138,7 @@ export function toMarkdown(r) {
   const total = r.confirmed.length + r.alsoBefore.length;
   const split = r.alsoBefore.length ? `: ${r.confirmed.length} new, ${r.alsoBefore.length} also in the old version` : '';
   const lines = [`**${total} ${total === 1 ? 'problem' : 'problems'} confirmed by code${split}**`, ''];
-  if (r.ended !== 'finished') lines.push(`The exploration did not finish normally (${clean(r.ended ?? 'no exploration')}), so coverage is incomplete.`, '');
+  if (r.ended !== 'finished') lines.push(r.ended === 'time' ? 'The time limit was reached, so parts of the ticket may not be tested.' : `The exploration did not finish normally (${clean(r.ended ?? 'no exploration')}), so coverage is incomplete.`, '');
   const list = (bugs) => {
     for (const [i, b] of bugs.entries()) {
       const { recipe, replays, old } = b.proof;

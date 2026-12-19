@@ -4,6 +4,7 @@ import { surfaceOf, web } from '@e2e-dev/web/engine';
 import { anthropic } from '@ai-sdk/anthropic';
 import { tool } from 'ai';
 import { z } from 'zod';
+import { existsSync, readFileSync } from 'node:fs';
 import { APP } from './ticketcheck/app.mjs';
 import { proofTools } from './ticketcheck/tools.mjs';
 
@@ -12,7 +13,10 @@ const MODE = process.env.QA_MODE ?? 'plain'; // plain | ticket | charter | proof
 
 // Team context: product vocabulary and rules the agent should know.
 // Only the charter and proof modes get it: plain mode is what a team gets by installing e2e on its own.
-const context = MODE === 'charter' || MODE === 'proof' ? APP.context : '';
+// GOAL_FILE: rules and ticket from build-charter.mjs. A goal on the command line may only have 2,000 characters.
+const goalFile = process.env.GOAL_FILE;
+if (goalFile && !existsSync(goalFile)) throw new Error(`GOAL_FILE ${goalFile} does not exist`);
+const context = MODE === 'charter' || MODE === 'proof' ? [goalFile ? readFileSync(goalFile, 'utf8') : '', APP.context && `=== ABOUT THE APP ===\n${APP.context}`].filter(Boolean).join('\n\n') : '';
 
 // TicketCheck layer: lets the agent probe the app's own API as a given test user,
 // so it can catch rules the UI hides but the API doesn't enforce.

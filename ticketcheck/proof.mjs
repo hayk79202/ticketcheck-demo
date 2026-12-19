@@ -146,6 +146,8 @@ export function recipeProblem(env, title, { steps, expected }) {
 
 // ---- Replay. ----
 
+const SAVE_DELAY = 1_500;
+
 /** What the page shows, as short text with long runs counted by code. */
 const describePage = async (page) => {
   // Fields nobody can name by label are named by their test id.
@@ -251,6 +253,11 @@ async function runSteps(env, plan, launchBrowser, beforeLast, finish, livePage) 
     if (!steps.length) await openPage();
     for (const [i, planned] of plan.entries()) {
       const step = (steps[i] = fillStep(planned, saved));
+      // Some apps save a moment after the click. A person does not leave the page that fast.
+      if (page && !livePage && ['api', 'open', 'signIn'].includes(step.do) && ['click', 'toggle', 'press', 'select'].includes(steps[i - 1]?.do)) {
+        await page.waitForTimeout(SAVE_DELAY);
+        await settle();
+      }
       if (step.do === 'api') {
         if (step.path.includes('{id}') && id === undefined) throw new Error('{id} was used before an api step returned an id');
         const path = step.path.replaceAll('{id}', encodeURIComponent(String(id)));
@@ -258,7 +265,7 @@ async function runSteps(env, plan, launchBrowser, beforeLast, finish, livePage) 
         log.push(`${step.method} ${path} as ${step.asUser} -> HTTP ${last.status}${last.measured.length ? ` (${last.measured.join('; ')})` : ''}`);
         unknownFields(step.body, last).forEach((name) => unknown.add(name));
         // A failed preparation step means the last step tests nothing.
-        if (i < steps.length - 1 && last.status >= 400) throw new Error(`preparation step ${i + 1} failed with HTTP ${last.status}`);
+        if (i < steps.length - 1 && last.status >= 400) throw new Error(`preparation step ${i + 1} failed with HTTP ${last.status}${last.text ? `: ${last.text.replace(/\s+/g, ' ').slice(0, 160)}` : ''}`);
         try {
           const answer = JSON.parse(last.text);
           id = answer?.id ?? id;
@@ -341,7 +348,7 @@ async function runSteps(env, plan, launchBrowser, beforeLast, finish, livePage) 
     return { ...(await finish({ page: steps.at(-1)?.do === 'api' ? undefined : page, last, rows, rowTexts, fullTexts, buttonTexts, lastStep: steps.at(-1) })), log, unknown: [...unknown] };
   } catch (error) {
     const shows = page ? await describePage(page).catch(() => undefined) : undefined;
-    return { error: String(error?.message ?? error).split('\n')[0].slice(0, 200), log, shows };
+    return { error: String(error?.message ?? error).split('\n')[0].slice(0, 260), log, shows };
   } finally {
     if (livePage && page) {
       page.off('request', onRequest);
@@ -467,8 +474,8 @@ async function replayOnce(env, recipe, launchBrowser) {
     const { page, last } = look;
     let result = await judge(look);
     if (page) {
-      // The page may still be drawing: give the correct result 2 seconds to appear, then look once more.
-      const until = Date.now() + 2_000;
+      // The page may still be drawing: give the correct result some time to appear, then look once more.
+      const until = Date.now() + (env.patience ?? 4_000);
       while (Date.now() < until && !result.met) {
         await page.waitForTimeout(100);
         result = await judge(look);

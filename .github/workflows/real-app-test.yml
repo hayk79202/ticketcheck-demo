@@ -16,7 +16,7 @@ on:
         default: claude-sonnet-5-5
       max_steps:
         description: 'Most steps the AI may plan (limits the cost)'
-        default: '20'
+        default: '10'
 
 permissions: {}
 
@@ -72,6 +72,7 @@ jobs:
         working-directory: new/.ticketcheck
         env:
           QA_MODE: proof
+          GOAL_FILE: goal.txt
           APP_DIR: ..
           TICKETCHECK_APP: apps/tududi/app.json
           TEST_PASSWORD: test-password-1 # made up for this test; the database is new and only on this machine
@@ -80,7 +81,7 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         # A failing exit code can simply mean "bugs found", so the summary job reads the report instead.
         continue-on-error: true
-        run: npx e2e explore "$(cat goal.txt)" --changed-since HEAD~1 --max-steps "$MAX_STEPS" --reporter list,json,markdown --output .e2e-model
+        run: npx e2e explore "$(head -n 1 goal.txt)" --changed-since HEAD~1 --max-steps "$MAX_STEPS" --timeout 900000 --reporter list,json,markdown --output .e2e-model
       - name: Repeat every reported bug
         if: ${{ !cancelled() }}
         working-directory: new/.ticketcheck

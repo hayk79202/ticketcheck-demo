@@ -10,10 +10,10 @@ import { generateText, isStepCount, tool } from 'ai';
 import { z } from 'zod';
 import { prove, recipeSchema, tryOnPage } from './proof.mjs';
 import { isNoise, mergeFindings } from './bug-report.mjs';
-import { dateText, recipeInputs } from './text.mjs';
+import { dateText, makeText, recipeInputs, TICKET_START } from './text.mjs';
 
 const MAX_BUGS = 8; // keeps the cost of one run bounded
-const MAX_CHECKS = 4;
+const MAX_CHECKS = 5;
 
 const FEEDBACK = {
   confirmed: 'Done: the app does not do the correct thing. Stop here.',
@@ -32,6 +32,46 @@ const signature = ({ steps }) => {
 const OPPOSITE = { accepted: 'refused', refused: 'accepted', listed: 'notListed', notListed: 'listed' };
 const contradicts = (a, b) => signature(a) === signature(b) && OPPOSITE[a.expected.is] === b.expected.is;
 
+/** What a check tests: its last action and what it calls correct. */
+const testOf = ({ steps, expected }) => {
+  const last = steps.at(-1);
+  return JSON.stringify([last.do, last.method, last.path?.replace(/\{[^}]*\}|\d+/g, '*'), last.button, last.label, last.key, last.inRow, expected.is, expected.inRow, expected.text === undefined ? null : makeText(expected.text), expected.label, expected.change]);
+};
+
+/**
+ * Calls of the tester that the app accepted, so nobody has to guess field names again.
+ * Reads the turns of the exploration; ids in paths become {uid} and {id}.
+ */
+export function acceptedCalls(report) {
+  const calls = new Map();
+  const note = (method, path, body, status) => {
+    if (method === 'GET' || status >= 300 || calls.size >= 15) return;
+    const shape = path.replace(/\?.*$/, '').split('/').map((part) => (/^\d+$/.test(part) ? '{id}' : /\{/.test(part) || (/\d/.test(part) && part.length >= 10) ? '{uid}' : part)).join('/');
+    const key = `${method} ${shape} ${Object.keys(body ?? {}).sort()}`;
+    if (!calls.has(key)) calls.set(key, `${method} ${shape}${body ? ` with ${JSON.stringify(body).slice(0, 200)}` : ''}`);
+  };
+  const turns = (report.run.results ?? []).flatMap((r) => r.attempts.flatMap((a) => a.steps.flatMap((s) => s.turns ?? [])));
+  for (const { calls: made = [], outcome = '' } of turns) {
+    // The answers stand in the same order as the calls. Cut-off answers are simply not used.
+    const statuses = [...outcome.matchAll(/\[apiRequest\] HTTP (\d+)/g)].map((m) => Number(m[1]));
+    for (const call of made) {
+      const [, name, input] = /^(\w+)\((.*)\)$/s.exec(call) ?? [];
+      try {
+        if (name === 'apiRequest') {
+          const status = statuses.shift();
+          const { method, path, body } = JSON.parse(input);
+          if (status) note(method, path, body, status);
+        } else if (name === 'tryOnPage' && /\[tryOnPage\] Done\./.test(outcome) && made.filter((c) => c.startsWith('tryOnPage')).length === 1) {
+          for (const step of JSON.parse(input).steps) if (step.do === 'api') note(step.method, step.path, step.body, 200);
+        }
+      } catch {
+        // A shortened call.
+      }
+    }
+  }
+  return [...calls.values()];
+}
+
 /** One verdict from all checks of one reported bug. `outside` is the AI's reason why the ticket does not cover it. */
 export function conclude(checks, outside) {
   const passed = checks.filter((c) => c.verdict === 'asExpected');
@@ -44,7 +84,13 @@ export function conclude(checks, outside) {
   }
   if (outside) return { verdict: 'outside', reason: outside };
   if (checks.some((c) => c.verdict === 'unstable')) return { verdict: 'unproven', reason: 'the problem appeared in only some replays' };
-  if (passed.length) return { verdict: 'notSeen', proof: passed.at(-1) };
+  if (passed.length) {
+    // The AI could not repeat the problem, then tested something easier. That says nothing about the report.
+    const failed = checks.filter((c) => c.verdict === 'invalid');
+    const same = passed.findLast((p) => failed.every((f) => testOf(f.recipe) === testOf(p.recipe)));
+    if (!same) return { verdict: 'unproven', reason: `the reported steps could not be repeated (${failed.at(-1).reason}), and the check that worked tested something else` };
+    return { verdict: 'notSeen', proof: same };
+  }
   return { verdict: 'unproven', reason: checks.length ? `no usable check: ${checks.at(-1).reason}` : 'the AI made no check' };
 }
 
@@ -58,7 +104,7 @@ const add = (total, usage, model) => {
   total.peakTokensPerCall = Math.max(total.peakTokensPerCall, input);
 };
 
-async function proveOne({ model, env, app, startPage, finding, usage, modelName, launchBrowser, used }) {
+async function proveOne({ model, env, app, startPage, calls, finding, usage, modelName, launchBrowser, used }) {
   const checks = [];
   let outside;
   const check = tool({
@@ -78,7 +124,7 @@ async function proveOne({ model, env, app, startPage, finding, usage, modelName,
     },
   });
   const notInTicket = tool({
-    description: 'Call this instead of check when no acceptance criterion says how the app must behave in the reported situation. The report is then shown to a person as a remark.',
+    description: 'Call this instead of check when nothing in the ticket, description included, says how the app must behave in the reported situation. The report is then shown to a person as a remark.',
     inputSchema: z.object({ reason: z.string().min(1).max(200).describe('One short sentence: what the ticket does not say') }),
     execute: async ({ reason }) => {
       outside = reason;
@@ -97,6 +143,7 @@ async function proveOne({ model, env, app, startPage, finding, usage, modelName,
         ``,
         `${app.pageCookies ? `The first page after signing in as ${app.users[0]}` : 'The page before signing in'}:\n${startPage}`,
         ``,
+        ...(calls.length ? [`API calls the app accepted from the tester (the users and ids are gone now, but the paths and field names are right):`, ...calls.map((c) => `- ${c}`), ``] : []),
         `Check this one problem with the check tool.`,
       ].join('\n').slice(0, 12_000),
     },
@@ -109,7 +156,7 @@ async function proveOne({ model, env, app, startPage, finding, usage, modelName,
       system: [
         `You check bug reports for a web app. For each report you write a short recipe: the steps, and what a CORRECT app does according to the ticket. Code runs it and decides.`,
         `Always take "expected" from the ticket, never from what the tester saw.`,
-        `The last step must do the same action, in the same situation, as the report. Never test another action instead. If the ticket has no rule for that action or situation, call notInTicket.`,
+        `The last step must do the same action, in the same situation, as the report. Never test another action instead. The description in the ticket counts like the criteria; then criterion is null. If nothing in the ticket says how that action or situation must work, call notInTicket. If you cannot repeat the reported action, stop: a check of something easier is worthless.`,
         `Test the simplest case that shows the problem, with one action at the end. To check something about one item (its owner, its status), use inRow. Start page steps by signing in${app.pageCookies ? ' with the signIn step' : ''}. Labels, buttons and row texts must match the page exactly.`,
         `Every check starts on a fresh copy of the app with only its starting data. Nothing the other tester created exists there, so create what you need in your steps.`,
         `Test users: ${app.users.join(', ')} (${app.usersHelp}). Today is ${dateText()} (UTC).`,
@@ -142,7 +189,7 @@ async function lookAtStart(env, firstSteps, launchBrowser) {
 }
 
 /** `openApp` and `openOldApp` start fresh copies (see fresh-app.mjs); without them everything runs on app.appUrl. */
-export async function proveFindings({ findings, ticket, model, modelName, app, launchBrowser, openApp, openOldApp }) {
+export async function proveFindings({ findings, ticket, model, modelName, app, launchBrowser, openApp, openOldApp, calls = [] }) {
   const env = { ...app, ticket, openApp, openOldApp };
   const usage = { model: modelName, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, peakTokensPerCall: 0 };
   const groups = mergeFindings(findings.filter((f) => !isNoise(f)));
@@ -156,7 +203,7 @@ export async function proveFindings({ findings, ticket, model, modelName, app, l
       continue;
     }
     try {
-      const { checks, outside } = await proveOne({ model, env, app, startPage, finding: group.finding, usage, modelName, launchBrowser, used });
+      const { checks, outside } = await proveOne({ model, env, app, startPage, calls, finding: group.finding, usage, modelName, launchBrowser, used });
       results.push({ ...base, ...conclude(checks, outside), checks });
     } catch (error) {
       results.push({ ...base, verdict: 'unproven', failed: true, reason: `the check could not run: ${String(error?.message ?? error).split('\n')[0].slice(0, 160)}`, checks: [] });
@@ -167,9 +214,9 @@ export async function proveFindings({ findings, ticket, model, modelName, app, l
 
 /** The ticket part of the goal built by build-charter.mjs, without our own instructions. */
 export const ticketOf = (goal) => {
-  const at = goal.lastIndexOf('Acceptance criteria:');
-  if (at === -1) throw new Error('No acceptance criteria in the goal');
-  return goal.slice(at);
+  const at = goal.indexOf(TICKET_START);
+  if (at === -1) throw new Error('No ticket in the goal');
+  return goal.slice(at + TICKET_START.length).trim();
 };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -185,8 +232,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const openOldApp = oldDir && existsSync(join(oldDir, 'package.json')) ? freshApp(APP, oldDir) : undefined;
   if (!openOldApp) console.warn('No old version to compare with (BASE_APP_DIR).');
   const modelName = process.env.E2E_MODEL ?? 'claude-sonnet-5-5';
-  const findings = JSON.parse(readFileSync(reportFile, 'utf8')).run.explore?.findings ?? [];
-  const out = await proveFindings({ findings, ticket: ticketOf(readFileSync(goalFile, 'utf8')), model: anthropic(modelName), modelName, app: APP, openApp: freshApp(APP, process.env.APP_DIR ?? '.'), openOldApp });
+  const report = JSON.parse(readFileSync(reportFile, 'utf8'));
+  const findings = report.run.explore?.findings ?? [];
+  const out = await proveFindings({ findings, ticket: ticketOf(readFileSync(goalFile, 'utf8')), model: anthropic(modelName), modelName, app: APP, openApp: freshApp(APP, process.env.APP_DIR ?? '.'), openOldApp, calls: acceptedCalls(report) });
   writeFileSync(outFile, JSON.stringify(out, null, 2));
   for (const r of out.results) console.log(`${r.verdict}: ${r.title}${r.reason ? ` (${r.reason})` : ''}${r.proof?.old ? ` [old version: ${r.proof.old.is}]` : ''}`);
   if (out.results.length && out.results.every((r) => r.failed)) process.exit(1);
