@@ -16,12 +16,14 @@ export default function Home() {
   const [title, setTitle] = useState('');
   const [due, setDue] = useState('');
   const [error, setError] = useState('');
+  const [openCount, setOpenCount] = useState(0);
 
   async function load(query = q) {
     const res = await fetch(`/api/tasks?q=${encodeURIComponent(query)}`);
     if (res.ok) {
       const data: Row[] = await res.json();
       setTasks(data);
+      setOpenCount(data.filter((t) => !t.done).length);
     }
   }
 
@@ -84,6 +86,7 @@ export default function Home() {
   return (
     <main>
       <h1>Team Tasks</h1>
+      {userId && <p aria-label="Open tasks">Open tasks: {openCount}</p>}
       <label>
         Signed in as{' '}
         <select aria-label="User" value={userId} onChange={(e) => void signIn(e.target.value)}>
