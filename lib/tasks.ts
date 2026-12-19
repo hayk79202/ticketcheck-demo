@@ -15,6 +15,7 @@ export function nextId(): number {
 }
 
 export const TITLE_MAX = 80;
+export const MAX_DAYS_AHEAD = 365;
 
 /** Returns an error message, or null when the title is valid. */
 export function validateTitle(title: unknown): string | null {
@@ -32,6 +33,8 @@ export function validateDue(due: unknown): string | null {
   if (due === null || due === undefined || due === '') return null;
   if (typeof due !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(due)) return 'Due date must be YYYY-MM-DD';
   if (due <= todayISO()) return 'Due date must be in the future';
+  const daysAhead = Math.floor((Date.parse(due) - Date.now()) / 86_400_000);
+  if (daysAhead > MAX_DAYS_AHEAD) return `Due date must be within ${MAX_DAYS_AHEAD} days`;
   return null;
 }
 
