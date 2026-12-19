@@ -78,7 +78,7 @@ const charter = [
     ? [
         `Today is ${dateText()} (UTC). For dates in tools use {daysFromToday: 0} for today, -1 for yesterday, 1 for tomorrow.`,
         `Never count characters or type long text yourself. For text over 60 characters, use apiRequest or tryOnPage with {char, length}. Never type {char, length} into the page yourself: only these tools understand it.`,
-        `Check the page with tryOnPage, not by hand, when the text is long, padded or only spaces, or when a button opens a browser prompt.`,
+        `tryOnPage works on the page you see and continues where you are; you stay signed in. Use it instead of doing the steps by hand when the text is long, padded or only spaces, or when a button opens a browser prompt.`,
         `Report each problem once, with report_finding, as soon as you have seen it. Give the exact user, texts and steps: another tester repeats every report from your words alone. Never report guesses, placeholders or things that work.`,
       ]
     : []),

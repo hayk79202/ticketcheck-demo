@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { after, before, test } from 'node:test';
 import { MockLanguageModelV4 } from 'ai/test';
-import { prove, recipeProblem, recipeSchema, textSchema } from './proof.mjs';
+import { chromium } from 'playwright-core';
+import { prove, tryOnPage, recipeProblem, recipeSchema, textSchema } from './proof.mjs';
 import { conclude, proveFindings, ticketOf } from './prove-findings.mjs';
 import { dateText, describeText, makeText, shorten } from './text.mjs';
 import { buildReport, isNoise, mergeFindings, toMarkdown } from './bug-report.mjs';
@@ -21,10 +22,13 @@ before(async () => {
     let body = { id: 7 };
     if (url.pathname === '/') {
       res.setHeader('content-type', 'text/html');
-      return res.end('<main><h1>Fake app</h1></main>');
+      return res.end(`<main><h1>Fake app</h1><input aria-label="Name"><ul><li>one</li><li>one more</li></ul><p role="alert"></p>
+        <button onclick="document.querySelector('li').textContent = prompt('New name') ?? 'cancelled'">Rename</button>
+        <button onclick="document.querySelector('[role=alert]').textContent = 'No'">Add</button></main>`);
     }
     if (url.pathname === '/api/flaky') res.statusCode = ++calls % 2 ? 500 : 200;
     else if (url.pathname === '/api/items' && req.method === 'GET') body = [{ id: 1, name: 'Big box' }].filter((i) => i.name.startsWith(url.searchParams.get('q') ?? ''));
+    else if (url.pathname === '/api/lazy') body = { id: 7, name: 'old name' };
     else if (url.pathname === '/api/items') res.statusCode = name.length > 10 ? 400 : 201;
     else res.statusCode = 404;
     res.end(JSON.stringify(body));
@@ -74,6 +78,57 @@ test('a failed preparation step, a missing item or an unreachable app proves not
   assert.equal(await verdict({ steps: [post({}, '/api/nope'), post({ name: { length: 11 } })] }), 'invalid');
   assert.equal(await verdict({ steps: [post({}, '/api/nope')] }), 'invalid');
   assert.equal((await prove({ ...env, appUrl: 'http://127.0.0.1:1' }, 'Name is rejected', recipe({}))).verdict, 'invalid');
+});
+
+test('an answer of 200 that ignored the value proves nothing', async () => {
+  const result = await prove(env, 'Name is accepted', recipe({ steps: [post({ name: 'new name' }, '/api/lazy')], expected: { is: 'refused' } }));
+  assert.equal(result.verdict, 'invalid');
+  assert.match(result.reason, /ignored "name"/);
+  assert.equal(await verdict({ steps: [post({ name: ' old name ' }, '/api/lazy')], expected: { is: 'refused' } }), 'confirmed');
+});
+
+test('a refused click before the last step, or a text that fits two rows, proves nothing', async () => {
+  const fill = { do: 'fill', label: 'Name', text: 'x' };
+  const expected = { is: 'listed', text: 'x' };
+  assert.match((await prove(env, 'x', recipe({ steps: [fill, { do: 'click', button: 'Add' }, fill], expected }))).reason, /step 2 was refused/);
+  assert.match((await prove(env, 'x', recipe({ steps: [{ do: 'click', button: 'Rename', inRow: 'one' }], expected }))).reason, /2 rows contain/);
+});
+
+test('every replay gets its own app, which is always closed, and the old version is compared', async () => {
+  const opened = [];
+  const open = (which, url = env.appUrl) => async () => {
+    const app = { which, closed: 0 };
+    opened.push(app);
+    return { appUrl: url, close: async () => app.closed++ };
+  };
+  const long = recipe({ steps: [post({ name: { length: 11 } })] });
+  const same = await prove({ ...env, openApp: open('new'), openOldApp: open('old') }, 'Name is rejected', long);
+  assert.equal(same.old.is, 'same');
+  assert.deepEqual(opened.map((a) => [a.which, a.closed]), [['new', 1], ['new', 1], ['old', 1]]);
+  const gone = await prove({ ...env, openApp: open('new'), openOldApp: open('old', 'http://127.0.0.1:1') }, 'Name is rejected', long);
+  assert.equal(gone.old.is, 'notPossible');
+  const noStart = await prove({ ...env, openApp: async () => { throw new Error('did not start'); } }, 'Name is rejected', long);
+  assert.equal(noStart.verdict, 'invalid');
+});
+
+test('on the live page the state stays, and only our answer reaches a prompt', async () => {
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext();
+    let engineSaw = 0;
+    context.on('dialog', (d) => { engineSaw++; void d.dismiss(); });
+    const livePage = await context.newPage();
+    await livePage.goto(env.appUrl);
+    const renamed = await tryOnPage(env, [{ do: 'click', button: 'Rename', promptText: 'renamed' }], { livePage });
+    assert.equal(renamed.error, undefined);
+    assert.equal(engineSaw, 0);
+    assert.match((await tryOnPage(env, [{ do: 'fill', label: 'Name', text: 'x' }], { livePage })).shows, /renamed/);
+    await livePage.getByRole('button', { name: 'Rename' }).click();
+    assert.equal(engineSaw, 1);
+    assert.equal(livePage.isClosed(), false);
+  } finally {
+    await browser.close();
+  }
 });
 
 test('recipes that cannot prove the report are refused', () => {
@@ -158,6 +213,14 @@ test('the report never says the app is fine, and shows everything even without p
   assert.match(md, /\*\*1 confirmed bug\*\*[\s\S]*Not proven \(1\)[\s\S]*Not seen again \(1\)[\s\S]*Checked that it is accepted/);
   assert.doesNotMatch(md, /behaved correctly/);
   assert.match(toMarkdown(buildReport(report([finding('Long name refused')]))), /Not proven \(1\)/);
+});
+
+test('a problem the old version has too is kept apart but never hidden', () => {
+  const at = (is) => ({ ...check('confirmed'), old: { is } });
+  const paths = (p, is) => ({ ...at(is), recipe: recipe({ steps: [post({}, p)] }) });
+  const r = buildReport(report([]), { comparedWithOld: true, results: [result('A', 'confirmed', paths('/api/a', 'different')), result('B', 'confirmed', paths('/api/b', 'same')), result('C', 'confirmed', paths('/api/c', 'notPossible')), result('D', 'confirmed', paths('/api/a', 'same'))] });
+  assert.deepEqual([r.confirmed.map((b) => b.title), r.alsoBefore.map((b) => b.title)], [['A', 'C'], ['B', 'D']]);
+  assert.match(toMarkdown(r), /2 confirmed bugs[\s\S]*Same as before this change \(2\)[\s\S]*the work is not finished/);
 });
 
 test('one bug under several criteria, lengths and users is one entry; different bugs stay apart', () => {

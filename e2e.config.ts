@@ -1,6 +1,6 @@
 import type { E2EConfig } from 'e2e';
 import { defineTool } from 'e2e/agent';
-import { web } from '@e2e-dev/web';
+import { surfaceOf, web } from '@e2e-dev/web/engine';
 import { anthropic } from '@ai-sdk/anthropic';
 import { tool } from 'ai';
 import { z } from 'zod';
@@ -42,6 +42,8 @@ const apiRequest = defineTool(
   { mutates: true },
 );
 
+const engine = web();
+
 export default {
   agents: {
     default: {
@@ -50,12 +52,12 @@ export default {
       ...(context ? { context } : {}),
       ...(MODE === 'charter' ? { tools: { apiRequest } } : {}),
       // Proof mode: exact-length texts and dates; prove-findings.mjs repeats every reported bug afterwards.
-      ...(MODE === 'proof' ? { tools: proofTools(APP) } : {}),
+      ...(MODE === 'proof' ? { tools: proofTools(APP, () => surfaceOf(engine)!.page()) } : {}),
     },
   },
   targets: [
     {
-      engine: web(),
+      engine,
       app: {
         url: APP_URL,
         // Production build, not `npm run dev`: a dev server is still compiling when the agent

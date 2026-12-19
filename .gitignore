@@ -1,6 +1,7 @@
 node_modules/
 .next/
 .e2e*/
+.base/
 goal.txt
 .env*
 next-env.d.ts

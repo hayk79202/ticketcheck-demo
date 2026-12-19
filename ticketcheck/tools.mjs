@@ -5,7 +5,8 @@ import { tool } from 'ai';
 import { z } from 'zod';
 import { callApi, methodSchema, pathSchema, stepsSchema, textSchema, tryOnPage } from './proof.mjs';
 
-export function proofTools({ appUrl, users, usersHelp, cookieFor }) {
+/** `livePage` returns the page the AI is looking at, so the tool and the AI always see the same screen. */
+export function proofTools({ appUrl, users, usersHelp, cookieFor }, livePage) {
   const env = { appUrl, cookieFor };
   return {
     apiRequest: defineTool(
@@ -28,10 +29,10 @@ export function proofTools({ appUrl, users, usersHelp, cookieFor }) {
     tryOnPage: defineTool(
       tool({
         description:
-          'Try something on the page and see the result: code does the steps in a fresh browser with exact text lengths, answers browser prompts (promptText), and returns what the page shows. Use it for every page check with long, padded or whitespace-only text, and for buttons that open a prompt. It judges nothing: compare the result with the ticket yourself. Sign in first with a select step.',
+          'Do steps on the page you are looking at and see the result: code does them with exact text lengths, answers browser prompts (promptText), and returns what the page shows. The page stays as it is afterwards: you stay signed in, and filters and checkboxes keep their state, so do not repeat earlier steps. Use it for every page check with long, padded or whitespace-only text, and for buttons that open a prompt. It judges nothing: compare the result with the ticket yourself.',
         inputSchema: z.object({ steps: stepsSchema(users) }),
         execute: async ({ steps }) => {
-          const r = await tryOnPage(env, steps);
+          const r = await tryOnPage(env, steps, { livePage: livePage() });
           return [
             r.error ? `A STEP FAILED (this is not a bug): ${r.error}` : `Done. List rows before the last step: ${r.rowsBefore}, after: ${r.rowsAfter}.`,
             ...r.log,

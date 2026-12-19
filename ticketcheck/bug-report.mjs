@@ -66,14 +66,15 @@ function shouldAccept({ expected, steps }) {
  * Proofs with the same kind of odd input in the same field and the same mistake (wrongly accepted or
  * wrongly refused) are one bug, whatever criterion number or length the AI wrote down.
  */
-function bugKey({ recipe }) {
+function bugKey({ recipe, old }) {
+  const before = old?.is === 'same';
   const last = recipe.steps.at(-1);
   const odd = recipeInputs(recipe)
     .map(({ field, text }) => ({ field: field.toLowerCase().split(' ')[0], kind: oddity(text) }))
     .filter((i) => i.kind);
   const accept = shouldAccept(recipe);
-  if (odd.length && accept !== null) return JSON.stringify([odd.map((i) => `${i.field}: ${i.kind}`).sort(), accept]);
-  return JSON.stringify([last.do, last.method, last.path?.replace(/\?.*$/, '').replace(/\/\d+/g, '/{id}'), last.button, last.label, recipe.expected.is]);
+  if (odd.length && accept !== null) return JSON.stringify([odd.map((i) => `${i.field}: ${i.kind}`).sort(), accept, before]);
+  return JSON.stringify([last.do, last.method, last.path?.replace(/\?.*$/, '').replace(/\/\d+/g, '/{id}'), last.button, last.label, recipe.expected.is, before]);
 }
 
 const place = ({ steps }) => {
@@ -110,7 +111,9 @@ export function buildReport(report, proofs) {
     bugs.set(key, bug);
   }
   return {
-    confirmed: [...bugs.values()],
+    confirmed: [...bugs.values()].filter((b) => b.proof.old?.is !== 'same'),
+    alsoBefore: [...bugs.values()].filter((b) => b.proof.old?.is === 'same'),
+    compared: proofs?.comparedWithOld === true,
     unproven: results.filter((r) => r.verdict === 'unproven'),
     notSeen: results.filter((r) => r.verdict === 'notSeen'),
     noise: all.length - real.length,
@@ -121,15 +124,26 @@ export function buildReport(report, proofs) {
 export function toMarkdown(r) {
   const lines = [`**${r.confirmed.length} confirmed ${r.confirmed.length === 1 ? 'bug' : 'bugs'}** (repeated by code, not only claimed by AI)`, ''];
   if (r.ended !== 'finished') lines.push(`The exploration did not finish normally (${clean(r.ended ?? 'no exploration')}), so coverage is incomplete.`, '');
-  for (const [i, b] of r.confirmed.entries()) {
-    const { recipe, replays } = b.proof;
-    lines.push(`${i + 1}. **${clean(b.title)}**${recipe.criterion ? ` (criterion ${recipe.criterion})` : ''}`);
-    lines.push(`   - Expected: ${say(recipe.expected)}. Seen: ${clean(replays[0].saw)}.`);
-    lines.push(`   - Steps: ${stepsOf(b.proof)}`);
-    const others = [...b.titles].filter((t) => t !== b.title);
-    if (others.length) lines.push(`   - Also reported as: ${others.map((t) => clean(t)).join('; ')}`);
-    if (b.places.size > 1) lines.push(`   - Confirmed in: ${[...b.places].map((p) => clean(p)).join('; ')}`);
+  const list = (bugs) => {
+    for (const [i, b] of bugs.entries()) {
+      const { recipe, replays, old } = b.proof;
+      lines.push(`${i + 1}. **${clean(b.title)}**${recipe.criterion ? ` (criterion ${recipe.criterion})` : ''}`);
+      lines.push(`   - Expected: ${say(recipe.expected)}. Seen: ${clean(replays[0].saw)}.`);
+      lines.push(`   - Steps: ${stepsOf(b.proof)}`);
+      if (old?.is === 'different') lines.push('   - The old version does this correctly.');
+      if (old?.is === 'notPossible') lines.push('   - These steps do not work on the old version, so it could not be compared.');
+      const others = [...b.titles].filter((t) => t !== b.title);
+      if (others.length) lines.push(`   - Same check for these reports (only the steps above were repeated): ${others.map((t) => clean(t)).join('; ')}`);
+      if (b.places.size > 1) lines.push(`   - Confirmed in: ${[...b.places].map((p) => clean(p)).join('; ')}`);
+    }
+  };
+  list(r.confirmed);
+  if (r.alsoBefore.length) {
+    // Not "ignore": a missing new rule also looks like this.
+    lines.push('', `**Same as before this change (${r.alsoBefore.length})**: code repeated these too, but the old version does the same. If the ticket asks for it, the work is not finished. If not, this pull request did not cause it.`, '');
+    list(r.alsoBefore);
   }
+  if (r.confirmed.length && !r.compared) lines.push('', 'The old version was not available, so these may have existed before this change.');
   if (r.unproven.length) {
     lines.push('', `**Not proven (${r.unproven.length})**: the AI reported this, but code could not decide. Please check by hand.`);
     for (const g of r.unproven) lines.push(`- ${clean(g.title)} (${clean(g.reason)})`);

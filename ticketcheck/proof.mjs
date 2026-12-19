@@ -137,8 +137,11 @@ export function recipeProblem(env, title, { steps, expected }) {
 /** What the page shows, as short text with long runs counted by code. */
 const describePage = async (page) => shorten(await page.locator('body').ariaSnapshot({ timeout: 2_000 })).slice(0, 2_500);
 
-/** Runs the steps in a fresh browser. `beforeLast` and `finish` get the helpers to look at the page. */
-async function runSteps(env, steps, launchBrowser, beforeLast, finish) {
+/**
+ * Runs the steps in a fresh browser, or on `livePage` when given: that page stays open and keeps its state.
+ * `beforeLast` and `finish` get the helpers to look at the page.
+ */
+async function runSteps(env, steps, launchBrowser, beforeLast, finish, livePage) {
   let browser;
   let page;
   let id;
@@ -155,15 +158,24 @@ async function runSteps(env, steps, launchBrowser, beforeLast, finish) {
       await page.waitForTimeout(50);
     }
   };
+  const onRequest = (q) => open.add(q);
+  const onDone = (q) => open.delete(q);
+  const watch = () => {
+    page.on('request', onRequest);
+    for (const done of ['requestfinished', 'requestfailed']) page.on(done, onDone);
+  };
   const openPage = async () => {
+    if (livePage) {
+      page = livePage;
+      return watch();
+    }
     browser = await launchBrowser();
     const context = await browser.newContext();
     const origin = new URL(env.appUrl).origin;
     await context.route('**/*', (route) => (new URL(route.request().url()).origin === origin ? route.continue() : route.abort()));
     page = await context.newPage();
     page.setDefaultTimeout(UI_TIMEOUT);
-    page.on('request', (q) => open.add(q));
-    for (const done of ['requestfinished', 'requestfailed']) page.on(done, (q) => open.delete(q));
+    watch();
     await page.goto(env.appUrl, { waitUntil: 'networkidle', timeout: 15_000 });
   };
   try {
@@ -188,17 +200,22 @@ async function runSteps(env, steps, launchBrowser, beforeLast, finish) {
         await settle();
         await beforeLast({ page, rows, rowTexts });
       }
-      const scope = step.inRow ? page.getByRole('listitem').filter({ hasText: step.inRow }).first() : page;
+      const scope = step.inRow ? page.getByRole('listitem').filter({ hasText: step.inRow }) : page;
+      if (step.inRow) {
+        await scope.first().waitFor({ timeout: UI_TIMEOUT });
+        const found = await scope.count();
+        if (found > 1) throw new Error(`${found} rows contain ${quote(step.inRow)}. Use text that only one row has`);
+      }
       if (step.do === 'select') {
-        await page.getByLabel(step.label, { exact: true }).selectOption({ label: step.option });
+        await page.getByLabel(step.label, { exact: true }).selectOption({ label: step.option }, { timeout: UI_TIMEOUT });
         log.push(`select "${step.option}" in "${step.label}"`);
       } else if (step.do === 'fill') {
         const text = makeText(step.text);
-        await page.getByLabel(step.label, { exact: true }).fill(text);
+        await page.getByLabel(step.label, { exact: true }).fill(text, { timeout: UI_TIMEOUT });
         log.push(`fill "${step.label}" with ${describeText(text)}`);
       } else if (step.do === 'toggle') {
         if (!step.inRow === !step.label) throw new Error('toggle needs either inRow or label');
-        await (step.inRow ? scope.getByRole('checkbox') : page.getByRole('checkbox', { name: step.label, exact: true })).click();
+        await (step.inRow ? scope.getByRole('checkbox') : page.getByRole('checkbox', { name: step.label, exact: true })).click({ timeout: UI_TIMEOUT });
         log.push(`toggle the checkbox "${(step.inRow ?? step.label).slice(0, 40)}"`);
       } else {
         const answer = step.promptText === undefined ? undefined : makeText(step.promptText);
@@ -208,13 +225,28 @@ async function runSteps(env, steps, launchBrowser, beforeLast, finish) {
           log.push(`the browser asked: "${dialog.message().slice(0, 100)}"`);
           return answer === undefined ? dialog.dismiss() : dialog.accept(answer);
         };
-        page.once('dialog', onDialog);
-        await scope.getByRole('button', { name: step.button, exact: true }).click();
-        page.off('dialog', onDialog);
+        // On the live page the test engine also answers prompts; during this click only we may.
+        const others = [page, page.context()].map((target) => [target, target.listeners('dialog')]);
+        others.forEach(([target]) => target.removeAllListeners('dialog'));
+        page.on('dialog', onDialog);
+        try {
+          await scope.getByRole('button', { name: step.button, exact: true }).click({ timeout: UI_TIMEOUT });
+          await settle();
+        } finally {
+          page.off('dialog', onDialog);
+          others.forEach(([target, listeners]) => listeners.forEach((listener) => target.on('dialog', listener)));
+        }
         if (answer !== undefined && !prompted) throw new Error(`"${step.button}" opened no prompt`);
         log.push(`click "${step.button}"${answer === undefined ? '' : ` and answer the prompt with ${describeText(answer)}`}`);
       }
-      if (i < steps.length - 1) await settle();
+      if (i < steps.length - 1) {
+        await settle();
+        // A refused preparation step means the last step tests something else.
+        if (!livePage && step.do === 'click') {
+          const alert = (await page.getByRole('alert').allInnerTexts()).find((t) => t.trim());
+          if (alert) throw new Error(`preparation step ${i + 1} was refused: the page shows ${quote(alert)}`);
+        }
+      }
     }
     if (page) await settle();
     return { ...(await finish({ page: steps.at(-1)?.do === 'api' ? undefined : page, last, rows, rowTexts })), log };
@@ -222,6 +254,10 @@ async function runSteps(env, steps, launchBrowser, beforeLast, finish) {
     const shows = page ? await describePage(page).catch(() => undefined) : undefined;
     return { error: String(error?.message ?? error).split('\n')[0].slice(0, 200), log, shows };
   } finally {
+    if (livePage && page) {
+      page.off('request', onRequest);
+      for (const done of ['requestfinished', 'requestfailed']) page.off(done, onDone);
+    }
     await browser?.close();
   }
 }
@@ -255,6 +291,9 @@ async function replayOnce(env, recipe, launchBrowser) {
       const saw = `HTTP ${last.status}`;
       // A missing item says nothing about the rule being tested.
       if (last.status === 404 && expected.status !== 404) return { problem: 'the API answered 404: the item may not exist any more. Create it in an earlier api step and use {id}' };
+      // An API that answers 200 but drops a value neither accepted nor refused it.
+      const dropped = ok && droppedField(steps.at(-1).body, last.text);
+      if (dropped) return { problem: `the API answered ${saw} but ignored "${dropped}": its answer shows another value. Test an action that really uses this value` };
       if (expected.is === 'accepted') return { met: ok, saw };
       if (expected.is === 'refused') {
         const exact = expected.status !== undefined && inTicket(env, expected.status);
@@ -305,6 +344,21 @@ async function replayOnce(env, recipe, launchBrowser) {
   });
 }
 
+/** Name of a sent field that the answer shows with another value, or undefined. */
+function droppedField(spec, text) {
+  const { body } = makeBody(spec);
+  if (!body) return undefined;
+  let answer;
+  try {
+    answer = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (answer === null || typeof answer !== 'object') return undefined;
+  const plain = (value) => String(value ?? '').trim();
+  return Object.keys(body).find((key) => key in answer && typeof (answer[key] ?? '') !== 'object' && plain(answer[key]) !== plain(body[key]));
+}
+
 /** For GET steps with a filter: is the item in the unfiltered list? */
 async function existsInApi(env, last, wanted) {
   if (last.do !== 'api' || !last.path.includes('?')) return false;
@@ -312,8 +366,8 @@ async function existsInApi(env, last, wanted) {
   return all.status < 300 && all.text.includes(JSON.stringify(wanted).slice(1, -1));
 }
 
-/** Runs steps on the page once and says what happened. Looks only; judges nothing. */
-export async function tryOnPage(env, steps, launchBrowser = defaultBrowser) {
+/** Runs steps once and says what happened. Judges nothing. With `livePage` it continues on that open page. */
+export async function tryOnPage(env, steps, { launchBrowser = defaultBrowser, livePage } = {}) {
   if (steps.at(-1)?.do === 'api') return { error: 'The last step must be on the page. For API calls use apiRequest.', log: [] };
   let before = 0;
   return runSteps(
@@ -327,6 +381,7 @@ export async function tryOnPage(env, steps, launchBrowser = defaultBrowser) {
       await page.waitForTimeout(200);
       return { rowsBefore: before, rowsAfter: await rows(), shows: await describePage(page) };
     },
+    livePage,
   );
 }
 
@@ -335,18 +390,45 @@ async function defaultBrowser() {
   return chromium.launch();
 }
 
+/** One replay on its own copy of the app (`openApp`), so nothing is left over from another check. */
+async function replayFresh(env, openApp, recipe, launchBrowser) {
+  if (!openApp) return replayOnce(env, recipe, launchBrowser);
+  let app;
+  try {
+    app = await openApp();
+    return await replayOnce({ ...env, appUrl: app.appUrl }, recipe, launchBrowser);
+  } catch (error) {
+    return { error: String(error?.message ?? error).split('\n')[0].slice(0, 200), log: [] };
+  } finally {
+    await app?.close();
+  }
+}
+
+/**
+ * Did the app already do this before the change? 'same' does not mean "not a bug":
+ * when the ticket asks for the new behaviour, the old behaviour is exactly what is wrong.
+ */
+async function compareWithOld(env, recipe, launchBrowser) {
+  const replay = await replayFresh(env, env.openOldApp, recipe, launchBrowser);
+  if (replay.error) return { is: 'notPossible', reason: replay.error };
+  return { is: replay.met ? 'different' : 'same', saw: replay.saw };
+}
+
 /** `title` is the reported claim; `recipe` is how the AI wants to check it. */
 export async function prove(env, title, recipe, launchBrowser = defaultBrowser) {
   const problem = recipeProblem(env, title, recipe);
   if (problem) return { verdict: 'invalid', reason: problem, replays: [] };
   const replays = [];
-  for (let i = 0; i < REPLAYS; i++) {
-    const replay = await replayOnce(env, recipe, launchBrowser);
-    replays.push(replay);
-    if (replay.error) return { verdict: 'invalid', reason: replay.error, replays };
-  }
+  // Without separate copies the replays share one app, so they must take turns.
+  if (env.openApp) replays.push(...(await Promise.all(Array.from({ length: REPLAYS }, () => replayFresh(env, env.openApp, recipe, launchBrowser)))));
+  else for (let i = 0; i < REPLAYS; i++) replays.push(await replayOnce(env, recipe, launchBrowser));
+  const broken = replays.find((r) => r.error);
+  if (broken) return { verdict: 'invalid', reason: broken.error, replays: [broken] };
   const failed = replays.filter((r) => !r.met).length;
-  if (failed === REPLAYS) return { verdict: 'confirmed', reason: `seen in ${REPLAYS} of ${REPLAYS} replays`, replays };
+  if (failed === REPLAYS) {
+    const old = env.openOldApp ? await compareWithOld(env, recipe, launchBrowser) : undefined;
+    return { verdict: 'confirmed', reason: `seen in ${REPLAYS} of ${REPLAYS} replays`, replays, ...(old ? { old } : {}) };
+  }
   if (failed === 0) return { verdict: 'asExpected', reason: 'the app did what the recipe calls correct, in every replay', replays };
   return { verdict: 'unstable', reason: 'the problem appeared in only some replays', replays };
 }
