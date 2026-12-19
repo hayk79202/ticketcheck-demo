@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { currentUser } from '@/lib/session';
-import { canDelete, canEdit, tasks, validateTitle, view } from '@/lib/tasks';
+import { canEdit, tasks, validateTitle, view } from '@/lib/tasks';
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -27,7 +27,6 @@ export async function DELETE(_req: Request, { params }: Ctx) {
   const { id } = await params;
   const index = tasks.findIndex((t) => t.id === Number(id));
   if (index === -1) return NextResponse.json({ error: 'Not found' }, { status: 404 });
-  if (!canDelete(user, tasks[index])) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
   tasks.splice(index, 1);
   return new NextResponse(null, { status: 204 });
 }
