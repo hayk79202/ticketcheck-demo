@@ -1,6 +1,6 @@
 import type { User } from './users';
 
-export type Task = { id: number; title: string; due: string | null; done: boolean; ownerId: string };
+export type Task = { id: number; title: string; due: string | null; done: boolean; ownerId: string; important?: boolean };
 
 const g = globalThis as unknown as { __tasks?: Task[]; __nextId?: number };
 g.__tasks ??= [
