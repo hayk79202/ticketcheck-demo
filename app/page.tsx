@@ -2,7 +2,7 @@
 
 import { useEffect, useState, type FormEvent } from 'react';
 
-type Row = { id: number; title: string; due: string | null; done: boolean; ownerId: string; canEdit: boolean; canDelete: boolean };
+type Row = { id: number; title: string; due: string | null; done: boolean; ownerId: string; canEdit: boolean; canDelete: boolean; important?: boolean };
 const USERS = [
   { id: 'ana', name: 'Ana (admin)' },
   { id: 'ben', name: 'Ben (member)' },
@@ -56,6 +56,16 @@ export default function Home() {
       const updated: Row = await res.json();
       setTasks((list) => list.map((x) => (x.id === t.id ? updated : x)));
     }
+  }
+
+  async function mark(t: Row) {
+    const res = await fetch(`/api/tasks/${t.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ important: !t.important }),
+    });
+    if (!res.ok) return setError((await res.json()).error ?? 'Something went wrong');
+    await load();
   }
 
   async function rename(t: Row) {
@@ -112,6 +122,8 @@ export default function Home() {
                 </label>
                 {t.due && <small> · due {t.due}</small>}
                 <small> · owner {t.ownerId}</small>
+                {t.important && <small> · important</small>}
+                {t.canEdit && <button onClick={() => void mark(t)} style={{ marginLeft: 8 }}>{t.important ? 'Remove mark' : 'Mark important'}</button>}
                 {t.canEdit && <button onClick={() => void rename(t)} style={{ marginLeft: 8 }}>Rename</button>}
                 {t.canDelete && <button onClick={() => void remove(t)} style={{ marginLeft: 8 }}>Delete</button>}
               </li>
