@@ -2,11 +2,12 @@
 // Builds the exploration goal from the GitHub issue linked in the PR body ("Closes #12").
 //   node build-charter.mjs ticket   -> the raw ticket (M1 arm b: the trivial version anyone can do)
 //   node build-charter.mjs charter  -> the TicketCheck QA charter (M1 arm c)
+//   node build-charter.mjs proof    -> the charter plus the rule that code must repeat every bug
 // Reads: PR_BODY, GITHUB_REPOSITORY, GH_TOKEN. Writes the goal to stdout.
 // Security: only issues written by repo owners, members or collaborators are used (issue text is
 // untrusted input to a model that runs with an AI key). Links, images and HTML are stripped.
 
-const mode = process.argv[2] === 'ticket' ? 'ticket' : 'charter';
+const mode = ['ticket', 'proof'].includes(process.argv[2]) ? process.argv[2] : 'charter';
 const body = process.env.PR_BODY ?? '';
 const repo = process.env.GITHUB_REPOSITORY;
 const token = process.env.GH_TOKEN;
@@ -71,6 +72,13 @@ const charter = [
   `For each acceptance criterion, pick the 1-2 checks most likely to break it: a boundary value (exactly at, just below, just above a limit), an empty or whitespace-only value, an invalid or past value, a state change (does the screen update after the action?), or a permission check for each user role.`,
   `Where the UI hides an action, also check that the API refuses it, using the apiRequest tool as each user role.`,
   `Report a finding for every criterion that is not met and name the criterion number. Skip cosmetic issues.`,
+  ...(mode === 'proof'
+    ? [
+        `Never count characters or type long text yourself. For text over 60 characters, use apiRequest or proveBug with {char, length}; to check long text on the page, use proveBug with fill steps.`,
+        `Before report_finding, call proveBug. Report a bug only when it answers CONFIRMED, once, with the same title. Never report placeholders, guesses or the same bug twice.`,
+        `If a browser prompt blocks you (for example Rename), that is a limit of your browser, not a bug: use proveBug with promptText.`,
+      ]
+    : []),
   `Acceptance criteria:`,
   ...criteria.map((c, i) => `${i + 1}. ${c}`),
   ...(extra > 0 ? [`(${extra} more criteria were left out to fit the step budget; mark them NOT VERIFIED.)`] : []),

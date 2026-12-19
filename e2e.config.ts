@@ -5,14 +5,15 @@ import { anthropic } from '@ai-sdk/anthropic';
 import { tool } from 'ai';
 import { z } from 'zod';
 import { readFileSync, existsSync } from 'node:fs';
+import { proofTools } from './ticketcheck/tools.mjs';
 
 const APP_URL = process.env.APP_URL ?? 'http://127.0.0.1:3000';
-const MODE = process.env.QA_MODE ?? 'plain'; // plain | ticket | charter
+const MODE = process.env.QA_MODE ?? 'plain'; // plain | ticket | charter | proof
 
 // Team context: product vocabulary and rules the agent should know.
-// Only the charter mode gets it: plain mode is what a team gets by installing e2e on its own.
+// Only the charter and proof modes get it: plain mode is what a team gets by installing e2e on its own.
 const context =
-  MODE === 'charter' && existsSync('ticketcheck/context.md') ? readFileSync('ticketcheck/context.md', 'utf8') : '';
+  (MODE === 'charter' || MODE === 'proof') && existsSync('ticketcheck/context.md') ? readFileSync('ticketcheck/context.md', 'utf8') : '';
 
 // TicketCheck layer: lets the agent probe the app's own API as a given test user,
 // so it can catch rules the UI hides but the API doesn't enforce.
@@ -40,6 +41,16 @@ const apiRequest = defineTool(
   { mutates: true },
 );
 
+// Proof mode: exact-length texts, and every bug is repeated by code before it counts.
+const proof = () =>
+  proofTools({
+    appUrl: APP_URL,
+    users: ['ana', 'ben', 'cara'],
+    usersHelp: 'ana is an admin; ben and cara are members',
+    cookieFor: (user: string) => `user=${user}`,
+    logFile: process.env.PROOF_LOG ?? '.e2e-proof/proofs.jsonl',
+  });
+
 export default {
   agents: {
     default: {
@@ -47,6 +58,7 @@ export default {
       model: anthropic(process.env.E2E_MODEL ?? 'claude-sonnet-5-5'),
       ...(context ? { context } : {}),
       ...(MODE === 'charter' ? { tools: { apiRequest } } : {}),
+      ...(MODE === 'proof' ? { tools: proof() } : {}),
     },
   },
   targets: [

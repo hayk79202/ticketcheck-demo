@@ -1,7 +1,8 @@
 name: model-test
 
 # Manual test: does the cheaper model still find the planted bug in PR #2 (branch ticket-1)?
-# Same app, ticket charter and step limit as ticket-qa.yml; only the model changes. Posts nothing to the PR.
+# Same app, ticket and step limit as ticket-qa.yml, plus proof mode: code repeats every bug before it counts.
+# Posts nothing to the PR.
 on:
   workflow_dispatch:
 
@@ -35,6 +36,8 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
+      - name: Use the current test tools on the PR's app code
+        run: git checkout "$GITHUB_SHA" -- e2e.config.ts ticketcheck package.json package-lock.json
       - run: npm install --no-audit --no-fund
       - name: Install browser
         run: npx e2e-web install chromium --with-deps
@@ -46,15 +49,18 @@ jobs:
         run: |
           PR_BODY="$(gh pr view 2 --repo "$GITHUB_REPOSITORY" --json body --jq .body)"
           export PR_BODY
-          node ticketcheck/build-charter.mjs charter > goal.txt
+          node ticketcheck/build-charter.mjs proof > goal.txt
       - name: Explore with the cheaper model
         env:
-          QA_MODE: charter
+          QA_MODE: proof
           E2E_MODEL: claude-haiku-5-5
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         # A failing exit code can simply mean "bugs found", so the summary job reads the report instead.
         continue-on-error: true
         run: npx e2e explore "$(cat goal.txt)" --changed-since origin/main --max-steps 20 --reporter list,json,markdown --output .e2e-model
+      - name: Keep the proof log with the report
+        if: ${{ !cancelled() }}
+        run: if [ -f .e2e-proof/proofs.jsonl ]; then cp .e2e-proof/proofs.jsonl .e2e-model/; fi
       - name: Upload evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -86,3 +92,7 @@ jobs:
         run: |
           set -o pipefail
           node ticketcheck/model-cost.mjs results/*/report.json | tee -a "$GITHUB_STEP_SUMMARY"
+          for dir in results/*/; do
+            printf '\n## Report %s\n\n' "$(basename "$dir")"
+            node ticketcheck/bug-report.mjs "$dir/report.json" "$dir/proofs.jsonl"
+          done | tee -a "$GITHUB_STEP_SUMMARY"
