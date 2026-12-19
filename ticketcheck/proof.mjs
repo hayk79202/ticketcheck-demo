@@ -1,8 +1,6 @@
-// Bug proof: the AI describes a bug as a small recipe, and this code (no AI) repeats it.
-// A bug is CONFIRMED only when, in every replay, the correct behaviour is absent AND the exact wrong
-// behaviour the AI described is present. A broken recipe (missing button, wrong URL) is never a bug.
-import { appendFileSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+// Bug proof: the AI writes the steps and what a CORRECT app does; this code (no AI) runs them and looks.
+// A bug is CONFIRMED only when every step works and the app does not do the correct thing, in every replay.
+// The AI never describes the wrong result: code reports what it saw. A broken recipe is never a bug.
 import { z } from 'zod';
 import { describeText, makeText, recipeInputs, shorten } from './text.mjs';
 
@@ -21,6 +19,7 @@ export const textSchema = z.union([
       spacesAfter: z.number().int().min(0).max(1000).default(0),
     })
     .describe('Text of an exact length, built and counted by code'),
+  z.object({ daysFromToday: z.number().int().min(-4000).max(4000) }).strict().describe('A date as YYYY-MM-DD: 0 is today, -1 yesterday, 1 tomorrow'),
 ]);
 
 const bodySchema = z.record(z.string(), z.union([textSchema, z.number(), z.boolean(), z.null()]));
@@ -67,7 +66,11 @@ export function stepsSchema(users) {
         z.object({ do: z.literal('api'), method: methodSchema, path: pathSchema.describe('{id} means the id returned by an earlier api step'), asUser, body: bodySchema.optional() }),
         z.object({ do: z.literal('select'), label: z.string(), option: z.string() }),
         z.object({ do: z.literal('fill'), label: z.string(), text: textSchema }),
-        z.object({ do: z.literal('toggle'), inRow: z.string().min(1).describe('Text of the list row whose checkbox to click') }),
+        z.object({
+            do: z.literal('toggle'),
+            inRow: z.string().min(1).optional().describe('Text of the list row whose checkbox to click'),
+            label: z.string().min(1).optional().describe('Or: label of a checkbox outside the list'),
+          }),
         z.object({
           do: z.literal('click'),
           button: z.string(),
@@ -80,29 +83,22 @@ export function stepsSchema(users) {
     .max(8);
 }
 
+const EXPECTED = z
+  .discriminatedUnion('is', [
+    z.object({ is: z.literal('accepted') }).describe('API: success (2xx). Page: the last click adds a row to the list.'),
+    z.object({ is: z.literal('refused'), status: z.number().int().min(400).max(499).optional().describe('Only when the ticket names the number') }).describe('API: an error (4xx). Page: the last click adds no row.'),
+    z.object({ is: z.literal('listed'), text: textSchema }).describe('After the last step the list (page, or a GET api step) contains this text'),
+    z.object({ is: z.literal('notListed'), text: textSchema }).describe('After the last step the list (page, or a GET api step) does not contain this text'),
+    z.object({ is: z.literal('message'), text: z.string().min(1).max(200) }).describe('The page shows this message, word for word from the ticket'),
+    z.object({ is: z.literal('counter'), label: z.string().min(1), change: z.number().int() }).describe('The number after this label changes by exactly this much in the last step, for example -1; 0 means it stays the same'),
+  ])
+  .describe('What a CORRECT app does after the last step, according to the ticket. Never the wrong result you saw.');
+
 export function recipeSchema(users) {
   return z.object({
-    title: z.string().min(8).max(160).describe('What is wrong, in one line. Use the same title in report_finding.'),
-    criterion: z.number().int().min(1).max(20).nullable().describe('Number of the acceptance criterion this breaks, or null'),
+    criterion: z.number().int().min(1).max(20).nullable().describe('Number of the acceptance criterion this is about, or null'),
     steps: stepsSchema(users).describe('All steps from a fresh page. The last step is the one that shows the bug. Create your own data; do not rely on earlier tests.'),
-    correct: z
-      .union([
-        z.object({ status: z.number().int() }).strict(),
-        z.object({ visibleText: z.string().min(1) }).strict(),
-        z.object({ hiddenText: z.string().min(1) }).strict(),
-        z.object({ newRow: z.boolean() }).strict(),
-        z.object({ textChanges: z.string().min(1) }).strict().describe('The text starting with this must change in the last step, for example a counter. Give the part before the number.'),
-      ])
-      .describe('What a correct app shows after the last step, taken from the ticket'),
-    observed: z
-      .union([
-        z.object({ status: z.number().int() }).strict(),
-        z.object({ visibleText: z.string().min(1) }).strict(),
-        z.object({ newRow: z.boolean() }).strict(),
-        z.object({ textSame: z.string().min(1) }).strict().describe('The text did not change in the last step. Use together with textChanges.'),
-        z.object({ rowGone: z.string().min(1) }).strict().describe('A row with this text was listed before the last step and is missing after it'),
-      ])
-      .describe('The wrong result you saw instead. It must contradict `correct`.'),
+    expected: EXPECTED,
   });
 }
 
@@ -110,28 +106,28 @@ export function recipeSchema(users) {
 const claimedLengths = (title) =>
   [...title.replace(/"[^"]*"/g, ' ').matchAll(/(\d+)(?:\s+\w+)?[\s-]*(?:char|letter|space)/gi)].map((m) => Number(m[1]));
 
+const inTicket = (env, text) => (env.ticket ?? '').toLowerCase().includes(String(text).toLowerCase());
+
 /** Problems that make a recipe unable to prove anything. Returns a message for the AI, or null. */
-export function recipeProblem(recipe) {
-  const { textChanges } = recipe.correct;
-  if ((textChanges || recipe.observed.textSame) && textChanges !== recipe.observed.textSame) return 'Use textChanges in `correct` and textSame in `observed` together, with the same text.';
-  const last = recipe.steps.at(-1);
-  const kinds = [recipe.correct, recipe.observed];
-  if (kinds.some((k) => 'status' in k) && last.do !== 'api') return 'A status can only be checked when the last step is an api step.';
-  if (kinds.some((k) => !('status' in k)) && last.do === 'api') return 'When the last step is an api step, give a status in both `correct` and `observed`.';
-  if (JSON.stringify(recipe.correct) === JSON.stringify(recipe.observed)) return '`correct` and `observed` are the same, so there is no bug to prove.';
-  // A hand-typed long text has an unknown length, so it may never match and "prove" anything.
-  if (kinds.some((k) => Object.values(k).some((v) => typeof v === 'string' && /(\S)\1{19,}/.test(v)))) {
-    return 'Do not copy long text into `correct` or `observed`. To check that the text was saved, use {newRow: true}.';
+export function recipeProblem(env, title, { steps, expected }) {
+  const last = steps.at(-1);
+  const onApi = last.do === 'api';
+  if (expected.is === 'listed' || expected.is === 'notListed') {
+    if (onApi && last.method !== 'GET') return 'To check a list through the API, the last step must be a GET.';
+    if (!makeText(expected.text).trim()) return 'Give a text that is not blank.';
+  }
+  if ((expected.is === 'message' || expected.is === 'counter') && onApi) return `"${expected.is}" can only be checked on the page, so the last step must be on the page.`;
+  // Only wording from the ticket is a requirement. Anything else is a guess about the app's texts.
+  if (expected.is === 'message' && !inTicket(env, expected.text)) return 'The ticket does not contain this message. Use "refused" to check that nothing was saved, or "counter" for a number.';
+  if ((expected.is === 'accepted' || expected.is === 'refused') && !onApi && (last.do !== 'click' || last.promptText !== undefined || !steps.some((s) => s.do === 'fill'))) {
+    return 'On the page, "accepted" and "refused" are for filling in a form and clicking the button that adds the item. For other actions use "listed", "notListed" or "counter".';
   }
   // A right answer about a 121-character text must not "confirm" a claim about 120 characters.
-  const claimed = claimedLengths(recipe.title);
-  const sent = recipeInputs(recipe).flatMap(({ text: t }) => [t.length, t.trim().length, t.length - t.trim().length]);
-  if (claimed.length && !claimed.some((n) => sent.includes(n))) {
-    return `The title talks about ${claimed.join(' and ')} characters, but the texts sent have other lengths. Fix the title or the text.`;
-  }
-  if (recipe.observed.newRow === false) return '`observed` {newRow: false} also fits a broken recipe. Run the same steps with tryOnPage, then name the wrong text the page shows (visibleText).';
-  if ([401, 404, 405].includes(recipe.observed.status) && ![401, 404, 405].includes(recipe.correct.status) && recipe.steps.length === 1 && last.path?.match(/\/\d+/)) {
-    return 'The item may simply not exist any more. Create it in an earlier api step and use {id} in the path.';
+  const claimed = claimedLengths(title);
+  const slack = /\b(over|above|more than|longer than|under|below|less than|shorter than|exceed\w*)\b/i.test(title) ? 1 : 0;
+  const sent = recipeInputs({ steps }).flatMap(({ text: t }) => [t.length, t.trim().length, t.length - t.trim().length]);
+  if (claimed.length && !claimed.some((n) => sent.some((l) => Math.abs(l - n) <= slack))) {
+    return `The report is about ${claimed.join(' and ')} characters, but the texts sent have other lengths.`;
   }
   return null;
 }
@@ -149,8 +145,7 @@ async function runSteps(env, steps, launchBrowser, beforeLast, finish) {
   let last;
   const log = [];
   const rows = () => page.getByRole('listitem').count();
-  const rowsWith = (text) => page.getByRole('listitem').filter({ hasText: text }).count();
-  const textOf = (text) => page.getByText(text).first().textContent({ timeout: 1_000 });
+  const rowTexts = () => page.getByRole('listitem').allTextContents();
   // Playwright's 'networkidle' only covers the first page load, so count the page's own requests instead.
   const open = new Set();
   const settle = async () => {
@@ -160,7 +155,19 @@ async function runSteps(env, steps, launchBrowser, beforeLast, finish) {
       await page.waitForTimeout(50);
     }
   };
+  const openPage = async () => {
+    browser = await launchBrowser();
+    const context = await browser.newContext();
+    const origin = new URL(env.appUrl).origin;
+    await context.route('**/*', (route) => (new URL(route.request().url()).origin === origin ? route.continue() : route.abort()));
+    page = await context.newPage();
+    page.setDefaultTimeout(UI_TIMEOUT);
+    page.on('request', (q) => open.add(q));
+    for (const done of ['requestfinished', 'requestfailed']) page.on(done, (q) => open.delete(q));
+    await page.goto(env.appUrl, { waitUntil: 'networkidle', timeout: 15_000 });
+  };
   try {
+    if (!steps.length) await openPage();
     for (const [i, step] of steps.entries()) {
       if (step.do === 'api') {
         if (step.path.includes('{id}') && id === undefined) throw new Error('{id} was used before an api step returned an id');
@@ -176,20 +183,10 @@ async function runSteps(env, steps, launchBrowser, beforeLast, finish) {
         }
         continue;
       }
-      if (!page) {
-        browser = await launchBrowser();
-        const context = await browser.newContext();
-        const origin = new URL(env.appUrl).origin;
-        await context.route('**/*', (route) => (new URL(route.request().url()).origin === origin ? route.continue() : route.abort()));
-        page = await context.newPage();
-        page.setDefaultTimeout(UI_TIMEOUT);
-        page.on('request', (q) => open.add(q));
-        for (const done of ['requestfinished', 'requestfailed']) page.on(done, (q) => open.delete(q));
-        await page.goto(env.appUrl, { waitUntil: 'networkidle', timeout: 15_000 });
-      }
+      if (!page) await openPage();
       if (i === steps.length - 1) {
         await settle();
-        await beforeLast({ rows, rowsWith, textOf });
+        await beforeLast({ page, rows, rowTexts });
       }
       const scope = step.inRow ? page.getByRole('listitem').filter({ hasText: step.inRow }).first() : page;
       if (step.do === 'select') {
@@ -200,8 +197,9 @@ async function runSteps(env, steps, launchBrowser, beforeLast, finish) {
         await page.getByLabel(step.label, { exact: true }).fill(text);
         log.push(`fill "${step.label}" with ${describeText(text)}`);
       } else if (step.do === 'toggle') {
-        await scope.getByRole('checkbox').click();
-        log.push(`toggle the checkbox of "${step.inRow.slice(0, 40)}"`);
+        if (!step.inRow === !step.label) throw new Error('toggle needs either inRow or label');
+        await (step.inRow ? scope.getByRole('checkbox') : page.getByRole('checkbox', { name: step.label, exact: true })).click();
+        log.push(`toggle the checkbox "${(step.inRow ?? step.label).slice(0, 40)}"`);
       } else {
         const answer = step.promptText === undefined ? undefined : makeText(step.promptText);
         let prompted = false;
@@ -219,7 +217,7 @@ async function runSteps(env, steps, launchBrowser, beforeLast, finish) {
       if (i < steps.length - 1) await settle();
     }
     if (page) await settle();
-    return { ...(await finish({ page, last, rows, rowsWith, textOf })), log };
+    return { ...(await finish({ page: steps.at(-1)?.do === 'api' ? undefined : page, last, rows, rowTexts })), log };
   } catch (error) {
     const shows = page ? await describePage(page).catch(() => undefined) : undefined;
     return { error: String(error?.message ?? error).split('\n')[0].slice(0, 200), log, shows };
@@ -228,40 +226,95 @@ async function runSteps(env, steps, launchBrowser, beforeLast, finish) {
   }
 }
 
-function replayOnce(env, recipe, launchBrowser) {
-  let rowsBefore = 0;
-  let textBefore;
-  const watched = recipe.correct.textChanges ?? recipe.observed.textSame;
-  const beforeLast = async ({ rows, rowsWith, textOf }) => {
-    rowsBefore = await rows();
-    if (watched) textBefore = await textOf(watched);
-    if ('rowGone' in recipe.observed && !(await rowsWith(recipe.observed.rowGone))) throw new Error(`no row with "${recipe.observed.rowGone}" before the last step`);
+const quote = (text) => `"${shorten(text).slice(0, 100)}"`;
+
+/** Runs the steps once. Returns { met, saw } or { error } when the run proves nothing. */
+async function replayOnce(env, recipe, launchBrowser) {
+  const { steps, expected } = recipe;
+  const sent = recipeInputs({ steps }).map((i) => i.text.trim());
+  const wanted = expected.text === undefined ? undefined : makeText(expected.text).trim();
+  const before = {};
+  const readCounter = async (page) => {
+    const text = await page.locator('body').innerText();
+    const at = text.indexOf(expected.label);
+    const number = at === -1 ? null : text.slice(at + expected.label.length).match(/^\D{0,5}(\d+)/);
+    return number ? Number(number[1]) : undefined;
   };
-  return runSteps(env, recipe.steps, launchBrowser, beforeLast, async ({ page, last, rows, rowsWith, textOf }) => {
-    const holds = async (check) => {
-      if ('status' in check) return last.status === check.status;
-      if ('newRow' in check) return (await rows()) > rowsBefore === check.newRow;
-      if ('textChanges' in check) return (await textOf(check.textChanges)) !== textBefore;
-      if ('textSame' in check) return (await textOf(check.textSame)) === textBefore;
-      if ('rowGone' in check) return (await rowsWith(check.rowGone)) === 0;
-      const visible = await page.getByText(check.visibleText ?? check.hiddenText).filter({ visible: true }).count();
-      return 'visibleText' in check ? visible > 0 : visible === 0;
-    };
-    if (page) {
-      // The page may still be drawing: wait until the described wrong result appears, then look once more.
-      const until = Date.now() + 2_000;
-      while (Date.now() < until && !(await holds(recipe.observed))) await page.waitForTimeout(100);
-      await page.waitForTimeout(200);
+  const beforeLast = async ({ page, rows, rowTexts }) => {
+    before.rows = await rows();
+    before.listed = wanted !== undefined && (await rowTexts()).some((t) => t.includes(wanted));
+    if (expected.is === 'counter') {
+      before.counter = await readCounter(page);
+      if (before.counter === undefined) throw new Error(`no number after ${quote(expected.label)} on the page before the last step`);
     }
-    const result = { correct: await holds(recipe.correct), observed: await holds(recipe.observed) };
-    // Neither or both: show the AI what the page really says, so it can fix the recipe.
-    return page && result.correct === result.observed ? { ...result, shows: await describePage(page) } : result;
+  };
+
+  const judge = async ({ page, last, rows, rowTexts }) => {
+    if (last && !page) {
+      const ok = last.status >= 200 && last.status < 300;
+      const saw = `HTTP ${last.status}`;
+      // A missing item says nothing about the rule being tested.
+      if (last.status === 404 && expected.status !== 404) return { problem: 'the API answered 404: the item may not exist any more. Create it in an earlier api step and use {id}' };
+      if (expected.is === 'accepted') return { met: ok, saw };
+      if (expected.is === 'refused') {
+        const exact = expected.status !== undefined && inTicket(env, expected.status);
+        return { met: exact ? last.status === expected.status : last.status >= 400 && last.status < 500, saw };
+      }
+      if (!ok) return { problem: `the list request answered ${saw}` };
+      const has = last.text.includes(JSON.stringify(wanted).slice(1, -1));
+      return { met: has === (expected.is === 'listed'), saw: `the list ${has ? 'contains' : 'does not contain'} ${quote(wanted)}` };
+    }
+    if (expected.is === 'message') {
+      const shown = (await page.getByText(expected.text).filter({ visible: true }).count()) > 0;
+      const alerts = (await page.getByRole('alert').allInnerTexts()).filter((t) => t.trim());
+      return { met: shown, saw: shown ? 'the message is shown' : alerts.length ? `the page shows ${alerts.map(quote).join(', ')}` : 'no message is shown' };
+    }
+    if (expected.is === 'counter') {
+      const now = await readCounter(page);
+      if (now === undefined) return { met: false, saw: `${quote(expected.label)} has no number any more` };
+      return { met: now - before.counter === expected.change, saw: `${quote(expected.label)} went from ${before.counter} to ${now}` };
+    }
+    if (expected.is === 'listed' || expected.is === 'notListed') {
+      const has = (await rowTexts()).some((t) => t.includes(wanted));
+      return { met: has === (expected.is === 'listed'), saw: `the list ${has ? 'contains' : 'does not contain'} ${quote(wanted)}` };
+    }
+    const added = (await rows()) - before.rows;
+    const alerts = (await page.getByRole('alert').allInnerTexts()).filter((t) => t.trim());
+    return { met: expected.is === 'accepted' ? added > 0 : added <= 0, saw: `${added > 0 ? 'a row was added' : 'no row was added'}${alerts.length ? `, and the page shows ${alerts.map(quote).join(', ')}` : ''}` };
+  };
+
+  return runSteps(env, steps, launchBrowser, beforeLast, async (look) => {
+    const { page } = look;
+    let result = await judge(look);
+    if (page) {
+      // The page may still be drawing: give the correct result 2 seconds to appear, then look once more.
+      const until = Date.now() + 2_000;
+      while (Date.now() < until && !result.met) {
+        await page.waitForTimeout(100);
+        result = await judge(look);
+      }
+      await page.waitForTimeout(200);
+      result = await judge(look);
+    }
+    if (result.problem) throw new Error(result.problem);
+    // "It is not listed" is only a bug when we know the item exists.
+    if (!result.met && expected.is === 'listed' && !before.listed && !sent.includes(wanted) && !(await existsInApi(env, steps.at(-1), wanted))) {
+      throw new Error(`${quote(wanted)} was never seen in the list, so its absence proves nothing. Create it in an earlier step`);
+    }
+    return page ? { ...result, shows: await describePage(page) } : result;
   });
+}
+
+/** For GET steps with a filter: is the item in the unfiltered list? */
+async function existsInApi(env, last, wanted) {
+  if (last.do !== 'api' || !last.path.includes('?')) return false;
+  const all = await callApi(env, { ...last, path: last.path.split('?')[0] });
+  return all.status < 300 && all.text.includes(JSON.stringify(wanted).slice(1, -1));
 }
 
 /** Runs steps on the page once and says what happened. Looks only; judges nothing. */
 export async function tryOnPage(env, steps, launchBrowser = defaultBrowser) {
-  if (steps.at(-1).do === 'api') return { error: 'The last step must be on the page. For API calls use apiRequest.', log: [] };
+  if (steps.at(-1)?.do === 'api') return { error: 'The last step must be on the page. For API calls use apiRequest.', log: [] };
   let before = 0;
   return runSteps(
     env,
@@ -282,8 +335,9 @@ async function defaultBrowser() {
   return chromium.launch();
 }
 
-export async function prove(env, recipe, launchBrowser = defaultBrowser) {
-  const problem = recipeProblem(recipe);
+/** `title` is the reported claim; `recipe` is how the AI wants to check it. */
+export async function prove(env, title, recipe, launchBrowser = defaultBrowser) {
+  const problem = recipeProblem(env, title, recipe);
   if (problem) return { verdict: 'invalid', reason: problem, replays: [] };
   const replays = [];
   for (let i = 0; i < REPLAYS; i++) {
@@ -291,13 +345,8 @@ export async function prove(env, recipe, launchBrowser = defaultBrowser) {
     replays.push(replay);
     if (replay.error) return { verdict: 'invalid', reason: replay.error, replays };
   }
-  if (replays.every((r) => r.observed && !r.correct)) return { verdict: 'confirmed', reason: `seen in ${REPLAYS} of ${REPLAYS} replays`, replays };
-  if (replays.every((r) => r.correct && !r.observed)) return { verdict: 'disproved', reason: 'the app behaved correctly in every replay', replays };
-  if (replays.some((r) => r.observed && !r.correct)) return { verdict: 'unstable', reason: 'the bug appeared in only some replays', replays };
-  return { verdict: 'invalid', reason: 'the app showed neither only the correct nor only the described wrong result', replays };
-}
-
-export function logProof(file, recipe, result) {
-  mkdirSync(dirname(file), { recursive: true });
-  appendFileSync(file, `${JSON.stringify({ at: new Date().toISOString(), recipe, ...result })}\n`);
+  const failed = replays.filter((r) => !r.met).length;
+  if (failed === REPLAYS) return { verdict: 'confirmed', reason: `seen in ${REPLAYS} of ${REPLAYS} replays`, replays };
+  if (failed === 0) return { verdict: 'asExpected', reason: 'the app did what the recipe calls correct, in every replay', replays };
+  return { verdict: 'unstable', reason: 'the problem appeared in only some replays', replays };
 }

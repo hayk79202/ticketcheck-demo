@@ -5,6 +5,7 @@ import { anthropic } from '@ai-sdk/anthropic';
 import { tool } from 'ai';
 import { z } from 'zod';
 import { readFileSync, existsSync } from 'node:fs';
+import { APP } from './ticketcheck/app.mjs';
 import { proofTools } from './ticketcheck/tools.mjs';
 
 const APP_URL = process.env.APP_URL ?? 'http://127.0.0.1:3000';
@@ -41,16 +42,6 @@ const apiRequest = defineTool(
   { mutates: true },
 );
 
-// Proof mode: exact-length texts, and every bug is repeated by code before it counts.
-const proof = () =>
-  proofTools({
-    appUrl: APP_URL,
-    users: ['ana', 'ben', 'cara'],
-    usersHelp: 'ana is an admin; ben and cara are members',
-    cookieFor: (user: string) => `user=${user}`,
-    logFile: process.env.PROOF_LOG ?? '.e2e-proof/proofs.jsonl',
-  });
-
 export default {
   agents: {
     default: {
@@ -58,7 +49,8 @@ export default {
       model: anthropic(process.env.E2E_MODEL ?? 'claude-sonnet-5-5'),
       ...(context ? { context } : {}),
       ...(MODE === 'charter' ? { tools: { apiRequest } } : {}),
-      ...(MODE === 'proof' ? { tools: proof() } : {}),
+      // Proof mode: exact-length texts and dates; prove-findings.mjs repeats every reported bug afterwards.
+      ...(MODE === 'proof' ? { tools: proofTools(APP) } : {}),
     },
   },
   targets: [

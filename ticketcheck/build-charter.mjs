@@ -7,6 +7,8 @@
 // Security: only issues written by repo owners, members or collaborators are used (issue text is
 // untrusted input to a model that runs with an AI key). Links, images and HTML are stripped.
 
+import { dateText } from './text.mjs';
+
 const mode = ['ticket', 'proof'].includes(process.argv[2]) ? process.argv[2] : 'charter';
 const body = process.env.PR_BODY ?? '';
 const repo = process.env.GITHUB_REPOSITORY;
@@ -74,9 +76,10 @@ const charter = [
   `Report a finding for every criterion that is not met and name the criterion number. Skip cosmetic issues.`,
   ...(mode === 'proof'
     ? [
+        `Today is ${dateText()} (UTC). For dates in tools use {daysFromToday: 0} for today, -1 for yesterday, 1 for tomorrow.`,
         `Never count characters or type long text yourself. For text over 60 characters, use apiRequest or tryOnPage with {char, length}. Never type {char, length} into the page yourself: only these tools understand it.`,
-        `Check the page with tryOnPage, not by hand, when the text is long, padded or only spaces, or when a button opens a browser prompt (for example Rename).`,
-        `Call proveBug only when you saw something wrong, never to show that something works. Before report_finding, call proveBug. Report a bug only when it answers CONFIRMED, once, with the same title. Never report placeholders, guesses or the same bug twice.`,
+        `Check the page with tryOnPage, not by hand, when the text is long, padded or only spaces, or when a button opens a browser prompt.`,
+        `Report each problem once, with report_finding, as soon as you have seen it. Give the exact user, texts and steps: another tester repeats every report from your words alone. Never report guesses, placeholders or things that work.`,
       ]
     : []),
   `Acceptance criteria:`,

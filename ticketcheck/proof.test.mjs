@@ -2,61 +2,90 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { after, before, test } from 'node:test';
+import { MockLanguageModelV4 } from 'ai/test';
 import { prove, recipeProblem, recipeSchema, textSchema } from './proof.mjs';
-import { describeText, makeText, shorten } from './text.mjs';
+import { conclude, proveFindings, ticketOf } from './prove-findings.mjs';
+import { dateText, describeText, makeText, shorten } from './text.mjs';
 import { buildReport, isNoise, mergeFindings, toMarkdown } from './bug-report.mjs';
 
 let server;
 let env;
 let calls = 0;
 before(async () => {
-  // Fake app: names up to 10 characters; every third call to /api/flaky fails.
+  // Fake app: names up to 10 characters; /api/flaky fails every second time; search only matches the start.
   server = createServer(async (req, res) => {
     let raw = '';
     for await (const c of req) raw += c;
     const name = raw ? JSON.parse(raw).name : '';
-    if (req.url === '/api/flaky') res.statusCode = ++calls % 2 ? 500 : 200;
-    else if (req.url === '/api/items') res.statusCode = name.length > 10 ? 400 : 201;
+    const url = new URL(req.url, 'http://x');
+    let body = { id: 7 };
+    if (url.pathname === '/') {
+      res.setHeader('content-type', 'text/html');
+      return res.end('<main><h1>Fake app</h1></main>');
+    }
+    if (url.pathname === '/api/flaky') res.statusCode = ++calls % 2 ? 500 : 200;
+    else if (url.pathname === '/api/items' && req.method === 'GET') body = [{ id: 1, name: 'Big box' }].filter((i) => i.name.startsWith(url.searchParams.get('q') ?? ''));
+    else if (url.pathname === '/api/items') res.statusCode = name.length > 10 ? 400 : 201;
     else res.statusCode = 404;
-    res.end(JSON.stringify({ id: 7 }));
+    res.end(JSON.stringify(body));
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  env = { appUrl: `http://127.0.0.1:${server.address().port}`, cookieFor: (u) => `user=${u}` };
+  env = { appUrl: `http://127.0.0.1:${server.address().port}`, cookieFor: (u) => `user=${u}`, ticket: 'Names up to 10 characters. Otherwise show "Name is too long". Others get a 403 error.' };
 });
 after(() => server.close());
 
 const post = (body, path = '/api/items') => ({ do: 'api', method: 'POST', path, asUser: 'a', body });
-const recipe = (over) => ({ title: 'Name is rejected', criterion: 1, steps: [post({ name: { length: 10 } })], correct: { status: 201 }, observed: { status: 400 }, ...over });
+const get = (path) => ({ do: 'api', method: 'GET', path, asUser: 'a' });
+const recipe = (over) => ({ criterion: 1, steps: [post({ name: { length: 10 } })], expected: { is: 'accepted' }, ...over });
+const verdict = async (over, title = 'Name is rejected') => (await prove(env, title, recipe(over))).verdict;
 
-test('text is built to the exact length', () => {
+test('text and dates are built exactly', () => {
   assert.equal(makeText({ length: 120 }).length, 120);
   assert.equal(makeText({ length: 120, spacesBefore: 2, spacesAfter: 3 }).length, 125);
   assert.equal(describeText(makeText({ length: 120, spacesAfter: 3 })), '123 characters, 120 after trimming');
   assert.equal(describeText(makeText({ char: ' ', length: 5 })), '5 characters, only spaces');
+  assert.equal(describeText('for client'), '"for client"');
   assert.equal(shorten(`- text: ${'a'.repeat(120)} end`), '- text: [a x120] end');
   assert.equal(textSchema.safeParse('a'.repeat(61)).success, false);
+  assert.equal(makeText(textSchema.parse({ daysFromToday: -1 })), dateText(-1));
+  assert.equal(new Date(dateText(1)) - new Date(dateText(0)), 86_400_000);
 });
 
 test('verdicts', async () => {
-  assert.equal((await prove(env, recipe({}))).verdict, 'disproved');
-  assert.equal((await prove(env, recipe({ steps: [post({ name: { length: 11 } })] }))).verdict, 'confirmed');
-  assert.equal((await prove(env, recipe({ steps: [post({}, '/api/flaky')], correct: { status: 200 }, observed: { status: 500 } }))).verdict, 'unstable');
-  assert.equal((await prove(env, recipe({ correct: { status: 200 }, observed: { status: 500 } }))).verdict, 'invalid');
+  assert.equal(await verdict({}), 'asExpected');
+  assert.equal(await verdict({ steps: [post({ name: { length: 11 } })] }), 'confirmed');
+  assert.equal(await verdict({ steps: [post({ name: { length: 11 } })], expected: { is: 'refused' } }), 'asExpected');
+  assert.equal(await verdict({ steps: [post({}, '/api/flaky')] }), 'unstable');
 });
 
-test('a failed preparation step or an unreachable app proves nothing', async () => {
-  assert.equal((await prove(env, recipe({ steps: [post({}, '/api/nope'), post({ name: { length: 11 } })] }))).verdict, 'invalid');
-  assert.equal((await prove({ ...env, appUrl: 'http://127.0.0.1:1' }, recipe({}))).verdict, 'invalid');
+test('a status number counts only when the ticket names it', async () => {
+  const steps = [post({ name: { length: 11 } })];
+  assert.equal(await verdict({ steps, expected: { is: 'refused', status: 422 } }), 'asExpected');
+  assert.equal(await verdict({ steps, expected: { is: 'refused', status: 403 } }), 'confirmed');
 });
 
-test('a claim about one length cannot be proven with another', () => {
-  assert.match(recipeProblem(recipe({ title: 'Exactly 10-character name rejected', steps: [post({ name: { length: 12 } })] })), /other lengths/);
-  assert.equal(recipeProblem(recipe({ title: 'Name of 10 characters padded with 2 spaces rejected', steps: [post({ name: { length: 10, spacesAfter: 2 } })] })), null);
+test('lists: a missing item is a bug only when it is known to exist', async () => {
+  assert.equal(await verdict({ steps: [get('/api/items?q=box')], expected: { is: 'listed', text: 'Big box' } }), 'confirmed');
+  assert.equal(await verdict({ steps: [get('/api/items?q=Big')], expected: { is: 'listed', text: 'Big box' } }), 'asExpected');
+  assert.equal(await verdict({ steps: [get('/api/items?q=box')], expected: { is: 'listed', text: 'Big bax' } }), 'invalid');
 });
 
-test('hand-typed long text cannot be the expected result', () => {
-  const steps = [{ do: 'fill', label: 'Name', text: { char: 'e', length: 10 } }];
-  assert.match(recipeProblem(recipe({ steps, correct: { visibleText: 'e'.repeat(127) }, observed: { visibleText: 'Too long' } })), /newRow/);
+test('a failed preparation step, a missing item or an unreachable app proves nothing', async () => {
+  assert.equal(await verdict({ steps: [post({}, '/api/nope'), post({ name: { length: 11 } })] }), 'invalid');
+  assert.equal(await verdict({ steps: [post({}, '/api/nope')] }), 'invalid');
+  assert.equal((await prove({ ...env, appUrl: 'http://127.0.0.1:1' }, 'Name is rejected', recipe({}))).verdict, 'invalid');
+});
+
+test('recipes that cannot prove the report are refused', () => {
+  const problem = (title, over) => recipeProblem(env, title, recipe(over));
+  const page = (last, expected) => ({ steps: [{ do: 'fill', label: 'Name', text: 'x' }, last], expected });
+  assert.match(problem('Exactly 10-character name rejected', { steps: [post({ name: { length: 12 } })] }), /other lengths/);
+  assert.equal(problem('Names over 10 characters accepted', { steps: [post({ name: { length: 11 } })] }), null);
+  assert.equal(problem('Name of 10 characters padded with 2 spaces rejected', { steps: [post({ name: { length: 10, spacesAfter: 2 } })] }), null);
+  assert.match(problem('x', page({ do: 'click', button: 'Add' }, { is: 'message', text: 'Items: 9' })), /does not contain/);
+  assert.equal(problem('x', page({ do: 'click', button: 'Add' }, { is: 'message', text: 'Name is too long' })), null);
+  assert.match(problem('x', { expected: { is: 'counter', label: 'Items:', change: 1 } }), /on the page/);
+  assert.match(problem('x', { steps: [{ do: 'select', label: 'User', option: 'A' }], expected: { is: 'accepted' } }), /form/);
 });
 
 test('other hosts and non-API paths are refused', () => {
@@ -64,49 +93,90 @@ test('other hosts and non-API paths are refused', () => {
   for (const path of ['https://example.com/api/x', '//example.com/api/x', '/admin']) assert.equal(schema.safeParse(recipe({ steps: [post({}, path)] })).success, false);
 });
 
-const finding = (title, over = {}) => ({ title, kind: 'issue', expected: 'x is saved', actual: 'y is shown', ...over });
+const finding = (title, over = {}) => ({ title, kind: 'issue', expected: 'x is saved', actual: 'y is shown', reproduction: ['do it'], ...over });
+const check = (v, over = {}) => ({ verdict: v, reason: 'r', replays: [{ log: ['step'], saw: 'HTTP 400' }], recipe: recipe(over) });
+
+test('turning the expectation around after a pass is not proof', () => {
+  const flipped = [check('asExpected'), check('confirmed', { expected: { is: 'refused' } })];
+  assert.equal(conclude(flipped).verdict, 'unproven');
+  assert.equal(conclude([...flipped].reverse()).verdict, 'unproven');
+  // A better test after a first one that missed the problem is fine.
+  assert.equal(conclude([check('asExpected'), check('confirmed', { steps: [post({ name: { length: 11 } })] })]).verdict, 'confirmed');
+  assert.equal(conclude([check('asExpected')]).verdict, 'notSeen');
+  assert.equal(conclude([check('invalid')]).verdict, 'unproven');
+  assert.equal(conclude([]).verdict, 'unproven');
+});
+
+const usage = { inputTokens: { total: 10, noCache: 10 }, outputTokens: { total: 5, text: 5 } };
+const say = (text) => ({ content: [{ type: 'text', text }], finishReason: { unified: 'stop' }, usage, warnings: [] });
+const callCheck = (input) => ({ content: [{ type: 'tool-call', toolCallId: `c${Math.random()}`, toolName: 'check', input: JSON.stringify(input) }], finishReason: { unified: 'tool-calls' }, usage, warnings: [] });
+const app = () => ({ ...env, users: ['a'], usersHelp: 'a' });
+async function run(answers, findings) {
+  let n = 0;
+  const model = new MockLanguageModelV4({ doGenerate: async () => { const a = answers[Math.min(n++, answers.length - 1)]; if (a instanceof Error) throw a; return a; } });
+  return { out: await proveFindings({ findings, ticket: env.ticket, model, modelName: 'm', app: app() }), calls: () => n };
+}
+
+test('every report gets a check, even when the AI first only talks', async () => {
+  const long = recipe({ steps: [post({ name: { length: 11 } })] });
+  const { out, calls: n } = await run([say('Looks fine to me'), callCheck(long)], [finding('Long name rejected')]);
+  assert.equal(out.results[0].verdict, 'confirmed');
+  assert.equal(n(), 2);
+  assert.equal(out.usage.inputTokens, 20);
+});
+
+test('checks per report are limited, wrong recipes can be fixed, and a broken AI call loses nothing', async () => {
+  const bad = recipe({ steps: [get('/api/items?q=box')], expected: { is: 'listed', text: 'Nope' } });
+  const good = recipe({ steps: [get('/api/items?q=box')], expected: { is: 'listed', text: 'Big box' } });
+  assert.equal((await run([callCheck(bad), callCheck(good)], [finding('Search misses the middle')])).out.results[0].verdict, 'confirmed');
+  const endless = await run([callCheck(bad)], [finding('Search misses the middle')]);
+  assert.equal(endless.out.results[0].checks.length, 4);
+  assert.equal(endless.out.results[0].verdict, 'unproven');
+  const broken = (await run([new Error('no credit')], [finding('Search misses the middle')])).out;
+  assert.equal(broken.results[0].failed, true);
+  assert.match(toMarkdown(buildReport({ run: { explore: { ended: 'finished', findings: [finding('Search misses the middle')] } } }, broken)), /Not proven \(1\)/);
+});
 
 test('repeats are merged, different lengths are not', () => {
   const groups = mergeFindings([finding('Blank name accepted and saved'), finding('Blank name accepted by API'), finding('Name of 10 characters rejected'), finding('Name of 11 characters rejected')]);
   assert.deepEqual(groups.map((g) => g.count), [2, 1, 1]);
 });
 
-test('empty findings are removed, real ones mentioning a placeholder field are kept', () => {
+test('empty or withdrawn reports are removed, real ones mentioning a placeholder field are kept', () => {
   assert.equal(isNoise(finding('Something', { expected: 'placeholder', actual: 'placeholder' })), true);
   assert.equal(isNoise(finding('Placeholder finding to be removed')), true);
+  assert.equal(isNoise(finding('Count is 1', { actual: 'It matches. (No defect found here; this entry should be discarded.)' })), true);
   assert.equal(isNoise(finding('Search placeholder text is missing')), false);
 });
 
-test('the report separates confirmed, unproven and rejected, and ignores old proofs', async () => {
-  const at = '2026-01-01T00:00:05.000Z';
-  const bug = recipe({ title: 'Long name rejected', steps: [post({ name: { length: 11 } })] });
-  const no = recipe({ title: 'Normal name rejected wrongly' });
-  const proofs = [
-    { at, recipe: bug, ...(await prove(env, bug)) },
-    { at, recipe: no, ...(await prove(env, no)) },
-    { at: '2025-01-01T00:00:00.000Z', recipe: recipe({ title: 'Old proof' }), verdict: 'confirmed', replays: [{ log: [] }] },
-  ];
-  const run = { startedAt: '2026-01-01T00:00:00.000Z', finishedAt: '2026-01-01T00:01:00.000Z', explore: { ended: 'finished', findings: [finding(bug.title), finding(no.title), finding('Page looks odd')] } };
-  const r = buildReport({ run }, proofs);
-  assert.deepEqual([r.confirmed.length, r.disproved.length, r.unproven.length], [1, 1, 1]);
-  assert.match(toMarkdown(r), /\*\*1 confirmed bug\*\*/);
+const report = (findings) => ({ run: { explore: { ended: 'finished', findings } } });
+const result = (title, v, proof) => ({ title, titles: [title], count: 1, verdict: v, proof, reason: 'no usable check' });
+
+test('the report never says the app is fine, and shows everything even without proof results', () => {
+  const findings = [finding('A'), finding('B'), finding('C')];
+  const md = toMarkdown(buildReport(report(findings), { results: [result('A', 'confirmed', check('confirmed')), result('B', 'notSeen', check('asExpected')), result('C', 'unproven')] }));
+  assert.match(md, /\*\*1 confirmed bug\*\*[\s\S]*Not proven \(1\)[\s\S]*Not seen again \(1\)[\s\S]*Checked that it is accepted/);
+  assert.doesNotMatch(md, /behaved correctly/);
+  assert.match(toMarkdown(buildReport(report([finding('Long name refused')]))), /Not proven \(1\)/);
 });
 
 test('one bug under several criteria, lengths and users is one entry; different bugs stay apart', () => {
-  const at = '2026-01-01T00:00:05.000Z';
   const step = (name, asUser = 'a', method = 'POST', path = '/api/items') => ({ do: 'api', method, path, asUser, ...(name === undefined ? {} : { body: { name } }) });
-  const proof = (title, criterion, steps, correct, observed) => ({ at, verdict: 'confirmed', replays: [{ log: [] }], recipe: { title, criterion, steps, correct: { status: correct }, observed: { status: observed } } });
+  const proof = (title, criterion, steps, is) => result(title, 'confirmed', check('confirmed', { criterion, steps, expected: { is } }));
   const padded = (length) => ({ length, spacesBefore: 2, spacesAfter: 2 });
-  const count = (proofs) =>
-    buildReport({ run: { startedAt: '2026-01-01T00:00:00.000Z', finishedAt: '2026-01-01T00:01:00.000Z', explore: { ended: 'finished', findings: [] } } }, proofs).confirmed.length;
-  const same = [proof('Padded 120 rejected', 1, [step(padded(120))], 201, 400), proof('Padded name refused', 4, [step(padded(118), 'b')], 201, 400)];
+  const count = (results) => buildReport(report([]), { results }).confirmed.length;
+  const same = [proof('Padded 120 rejected', 1, [step(padded(120))], 'accepted'), proof('Padded name refused', 4, [step(padded(118), 'b')], 'accepted')];
   assert.equal(count(same), 1);
   const different = [
-    proof('Blank name accepted', 3, [step({ char: ' ', length: 3 })], 400, 201),
-    proof('Padded too long name accepted', 2, [step(padded(121))], 400, 201),
-    proof('Long name accepted', 2, [step({ length: 121 })], 400, 201),
-    proof('Anyone can delete', 2, [step('x'), step(undefined, 'b', 'DELETE', '/api/items/{id}')], 403, 204),
-    proof('Anyone can rename', 2, [step('x'), step('y', 'b', 'PATCH', '/api/items/{id}')], 403, 200),
+    proof('Blank name accepted', 3, [step({ char: ' ', length: 3 })], 'refused'),
+    proof('Padded too long name accepted', 2, [step(padded(121))], 'refused'),
+    proof('Long name accepted', 2, [step({ length: 121 })], 'refused'),
+    proof('Anyone can delete', 2, [step('x'), step(undefined, 'b', 'DELETE', '/api/items/{id}')], 'refused'),
+    proof('Anyone can rename', 2, [step('x'), step('y', 'b', 'PATCH', '/api/items/{id}')], 'refused'),
   ];
   assert.equal(count([...same, ...different]), 6);
+});
+
+test('only the ticket part of the goal is used as the ticket', () => {
+  assert.equal(ticketOf('Use at most 60 characters.\nAcceptance criteria:\n1. Names work'), 'Acceptance criteria:\n1. Names work');
 });

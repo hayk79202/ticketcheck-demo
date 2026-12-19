@@ -66,9 +66,18 @@ jobs:
         # A failing exit code can simply mean "bugs found", so the summary job reads the report instead.
         continue-on-error: true
         run: npx e2e explore "$(cat goal.txt)" --changed-since origin/main --max-steps 20 --reporter list,json,markdown --output .e2e-model
-      - name: Keep the proof log with the report
+      - name: Repeat every reported bug
         if: ${{ !cancelled() }}
-        run: if [ -f .e2e-proof/proofs.jsonl ]; then cp .e2e-proof/proofs.jsonl .e2e-model/; fi
+        env:
+          E2E_MODEL: claude-haiku-5-5
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        # Without results the report simply says "not proven", so evidence is uploaded either way.
+        continue-on-error: true
+        run: |
+          # A fresh copy of the app: the exploration filled its own copy with test data.
+          npm run start -- -H 127.0.0.1 > app.log 2>&1 &
+          curl --silent --fail --output /dev/null --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:3000/
+          node ticketcheck/prove-findings.mjs .e2e-model/report.json goal.txt .e2e-model/proofs.json
       - name: Upload evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -102,5 +111,5 @@ jobs:
           node ticketcheck/model-cost.mjs results/*/report.json | tee -a "$GITHUB_STEP_SUMMARY"
           for dir in results/*/; do
             printf '\n## Report %s\n\n' "$(basename "$dir")"
-            node ticketcheck/bug-report.mjs "$dir/report.json" "$dir/proofs.jsonl"
+            node ticketcheck/bug-report.mjs "$dir/report.json" "$dir/proofs.json"
           done | tee -a "$GITHUB_STEP_SUMMARY"
