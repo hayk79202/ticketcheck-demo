@@ -122,6 +122,8 @@ jobs:
       - name: Show cost and findings
         run: |
           set -o pipefail
+          # A single evidence file is unpacked without its own folder.
+          if [ -f results/report.json ]; then mv results one && mkdir results && mv one results/run; fi
           node ticketcheck/model-cost.mjs results/*/report.json | tee -a "$GITHUB_STEP_SUMMARY"
           for dir in results/*/; do
             printf '\n## Report %s\n\n' "$(basename "$dir")"

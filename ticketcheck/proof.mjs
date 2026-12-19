@@ -75,7 +75,7 @@ export function stepsSchema(users) {
           do: z.literal('click'),
           button: z.string(),
           inRow: z.string().min(1).optional().describe('Text of the list row that holds the button'),
-          promptText: textSchema.optional().describe('Answer for a browser prompt this click opens'),
+          promptText: textSchema.optional().describe('Answer for a browser prompt this click opens; any text confirms a yes/no question'),
         }),
       ]),
     )
@@ -236,6 +236,8 @@ async function runSteps(env, steps, launchBrowser, beforeLast, finish, livePage)
           page.off('dialog', onDialog);
           others.forEach(([target, listeners]) => listeners.forEach((listener) => target.on('dialog', listener)));
         }
+        // Cancelling a question is not what a user does who wants the action.
+        if (answer === undefined && prompted && !livePage) throw new Error(`"${step.button}" asked a question. Answer it with promptText (any text also confirms a yes/no question)`);
         if (answer !== undefined && !prompted) throw new Error(`"${step.button}" opened no prompt`);
         log.push(`click "${step.button}"${answer === undefined ? '' : ` and answer the prompt with ${describeText(answer)}`}`);
       }

@@ -4,7 +4,7 @@
 // Only bugs our own code repeated are called confirmed. Everything else stays visible, merged, below.
 import { existsSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { makeText, recipeInputs, shorten } from './text.mjs';
+import { dateText, makeText, recipeInputs, shorten } from './text.mjs';
 
 const clean = (s, max = 160) => String(s).replace(/[\r\n|]+/g, ' ').replace(/[<>`]/g, '').replace(/@/g, '(at)').trim().slice(0, max);
 
@@ -48,7 +48,12 @@ export function mergeFindings(findings) {
 function oddity(text) {
   if (text === '') return 'empty';
   if (text.trim() === '') return 'only spaces';
-  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return 'date';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+    // 2027-02-30 looks like a date but does not exist: another mistake than a date that is too far away.
+    const day = new Date(`${text}T00:00:00Z`);
+    if (Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== text) return 'impossible date';
+    return text > dateText() ? 'future date' : 'date today or earlier';
+  }
   if (text !== text.trim()) return 'padded';
   return text.length > 60 ? 'long' : null;
 }
@@ -115,6 +120,7 @@ export function buildReport(report, proofs) {
     alsoBefore: [...bugs.values()].filter((b) => b.proof.old?.is === 'same'),
     compared: proofs?.comparedWithOld === true,
     unproven: results.filter((r) => r.verdict === 'unproven'),
+    outside: results.filter((r) => r.verdict === 'outside'),
     notSeen: results.filter((r) => r.verdict === 'notSeen'),
     noise: all.length - real.length,
     ended: explore?.ended,
@@ -122,7 +128,9 @@ export function buildReport(report, proofs) {
 }
 
 export function toMarkdown(r) {
-  const lines = [`**${r.confirmed.length} confirmed ${r.confirmed.length === 1 ? 'bug' : 'bugs'}** (repeated by code, not only claimed by AI)`, ''];
+  const total = r.confirmed.length + r.alsoBefore.length;
+  const split = r.alsoBefore.length ? `: ${r.confirmed.length} new, ${r.alsoBefore.length} also in the old version` : '';
+  const lines = [`**${total} ${total === 1 ? 'problem' : 'problems'} confirmed by code${split}**`, ''];
   if (r.ended !== 'finished') lines.push(`The exploration did not finish normally (${clean(r.ended ?? 'no exploration')}), so coverage is incomplete.`, '');
   const list = (bugs) => {
     for (const [i, b] of bugs.entries()) {
@@ -137,16 +145,21 @@ export function toMarkdown(r) {
       if (b.places.size > 1) lines.push(`   - Confirmed in: ${[...b.places].map((p) => clean(p)).join('; ')}`);
     }
   };
+  if (r.confirmed.length && r.alsoBefore.length) lines.push('**New in this change**', '');
   list(r.confirmed);
   if (r.alsoBefore.length) {
     // Not "ignore": a missing new rule also looks like this.
-    lines.push('', `**Same as before this change (${r.alsoBefore.length})**: code repeated these too, but the old version does the same. If the ticket asks for it, the work is not finished. If not, this pull request did not cause it.`, '');
+    lines.push('', `**Also in the old version (${r.alsoBefore.length})**: the app already did this before the change. If the ticket asks for a new rule here, the work is not finished. If not, this pull request did not cause it.`, '');
     list(r.alsoBefore);
   }
   if (r.confirmed.length && !r.compared) lines.push('', 'The old version was not available, so these may have existed before this change.');
   if (r.unproven.length) {
     lines.push('', `**Not proven (${r.unproven.length})**: the AI reported this, but code could not decide. Please check by hand.`);
     for (const g of r.unproven) lines.push(`- ${clean(g.title)} (${clean(g.reason)})`);
+  }
+  if (r.outside.length) {
+    lines.push('', `**Not covered by the ticket (${r.outside.length})**: remarks from the AI, not tested by code.`);
+    for (const g of r.outside) lines.push(`- ${clean(g.title)} (${clean(g.reason)})`);
   }
   if (r.notSeen.length) {
     // Never "the app is fine": we only know what this one check did.

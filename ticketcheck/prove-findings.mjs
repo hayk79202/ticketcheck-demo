@@ -7,6 +7,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { generateText, isStepCount, tool } from 'ai';
+import { z } from 'zod';
 import { prove, recipeSchema, tryOnPage } from './proof.mjs';
 import { isNoise, mergeFindings } from './bug-report.mjs';
 import { dateText, recipeInputs } from './text.mjs';
@@ -31,8 +32,8 @@ const signature = ({ steps }) => {
 const OPPOSITE = { accepted: 'refused', refused: 'accepted', listed: 'notListed', notListed: 'listed' };
 const contradicts = (a, b) => signature(a) === signature(b) && OPPOSITE[a.expected.is] === b.expected.is;
 
-/** One verdict from all checks of one reported bug. */
-export function conclude(checks) {
+/** One verdict from all checks of one reported bug. `outside` is the AI's reason why the ticket does not cover it. */
+export function conclude(checks, outside) {
   const passed = checks.filter((c) => c.verdict === 'asExpected');
   const confirmed = checks.find((c) => c.verdict === 'confirmed');
   if (confirmed) {
@@ -41,6 +42,7 @@ export function conclude(checks) {
       ? { verdict: 'unproven', reason: 'the AI gave two opposite answers about what is correct' }
       : { verdict: 'confirmed', proof: confirmed };
   }
+  if (outside) return { verdict: 'outside', reason: outside };
   if (checks.some((c) => c.verdict === 'unstable')) return { verdict: 'unproven', reason: 'the problem appeared in only some replays' };
   if (passed.length) return { verdict: 'notSeen', proof: passed.at(-1) };
   return { verdict: 'unproven', reason: checks.length ? `no usable check: ${checks.at(-1).reason}` : 'the AI made no check' };
@@ -56,17 +58,31 @@ const add = (total, usage, model) => {
   total.peakTokensPerCall = Math.max(total.peakTokensPerCall, input);
 };
 
-async function proveOne({ model, env, app, startPage, finding, usage, modelName, launchBrowser }) {
+async function proveOne({ model, env, app, startPage, finding, usage, modelName, launchBrowser, used }) {
   const checks = [];
+  let outside;
   const check = tool({
     description: 'Runs your recipe twice, each time on a fresh copy of the app, and says whether the app does the correct thing.',
     inputSchema: recipeSchema(app.users),
     execute: async (recipe) => {
       if (checks.length >= MAX_CHECKS) return 'No checks left. Stop.';
-      const result = await prove(env, finding.title, recipe, launchBrowser);
+      // The same steps cannot test two different reports: one of them would get a wrong answer.
+      const key = JSON.stringify([recipe.steps, recipe.expected]);
+      const result = used.has(key) && used.get(key) !== finding.title
+        ? { verdict: 'invalid', reason: `these steps already tested another report ("${used.get(key).slice(0, 80)}"). Do the action this report is about, or call notInTicket`, replays: [] }
+        : await prove(env, finding.title, recipe, launchBrowser);
+      if (!used.has(key)) used.set(key, finding.title);
       checks.push({ recipe, ...result });
       const replay = result.replays.at(-1);
       return [FEEDBACK[result.verdict], `Reason: ${result.reason}`, ...(replay?.log ?? []), ...(replay?.saw ? [`Seen: ${replay.saw}`] : []), ...(replay?.shows ? [`The page shows:\n${replay.shows}`] : [])].join('\n');
+    },
+  });
+  const notInTicket = tool({
+    description: 'Call this instead of check when no acceptance criterion says how the app must behave in the reported situation. The report is then shown to a person as a remark.',
+    inputSchema: z.object({ reason: z.string().min(1).max(200).describe('One short sentence: what the ticket does not say') }),
+    execute: async ({ reason }) => {
+      outside = reason;
+      return 'Noted. Stop here.';
     },
   });
   const messages = [
@@ -85,14 +101,15 @@ async function proveOne({ model, env, app, startPage, finding, usage, modelName,
       ].join('\n').slice(0, 12_000),
     },
   ];
-  const finished = () => checks.length >= MAX_CHECKS || checks.some((c) => c.verdict === 'confirmed');
+  const finished = () => !!outside || checks.length >= MAX_CHECKS || checks.some((c) => c.verdict === 'confirmed');
   // Second round only when the AI answered without checking anything.
-  for (let round = 0; round < 2 && !checks.length; round++) {
+  for (let round = 0; round < 2 && !checks.length && !outside; round++) {
     const result = await generateText({
       model,
       system: [
         `You check bug reports for a web app. For each report you write a short recipe: the steps, and what a CORRECT app does according to the ticket. Code runs it and decides.`,
-        `Always take "expected" from the ticket, never from what the tester saw. If the report contradicts the ticket, still test what the ticket says.`,
+        `Always take "expected" from the ticket, never from what the tester saw.`,
+        `The last step must do the same action, in the same situation, as the report. Never test another action instead. If the ticket has no rule for that action or situation, call notInTicket.`,
         `Test the simplest case that shows the problem, with one action at the end. Start page steps by signing in. Labels, buttons and row texts must match the page exactly.`,
         `Every check starts on a fresh copy of the app with only its starting data. Nothing the other tester created exists there, so create what you need in your steps.`,
         `Test users: ${app.users.join(', ')} (${app.usersHelp}). Today is ${dateText()} (UTC).`,
@@ -101,14 +118,14 @@ async function proveOne({ model, env, app, startPage, finding, usage, modelName,
         `Ticket:\n${env.ticket}`,
       ].join('\n'),
       messages,
-      tools: { check },
+      tools: { check, notInTicket },
       stopWhen: [isStepCount(MAX_CHECKS + 1), finished],
       maxRetries: 3,
     });
     for (const step of result.steps) add(usage, step.usage, modelName);
-    messages.push(...result.response.messages, { role: 'user', content: 'You have not checked anything yet. Call the check tool now.' });
+    messages.push(...result.response.messages, { role: 'user', content: 'You have not checked anything yet. Call check or notInTicket now.' });
   }
-  return checks;
+  return { checks, outside };
 }
 
 /** The page before signing in, so the AI knows the real labels. */
@@ -130,6 +147,7 @@ export async function proveFindings({ findings, ticket, model, modelName, app, l
   const groups = mergeFindings(findings.filter((f) => !isNoise(f)));
   const startPage = groups.length ? await lookAtStart(env, launchBrowser) : undefined;
   const results = [];
+  const used = new Map();
   for (const [i, group] of groups.entries()) {
     const base = { title: group.title, titles: group.titles, count: group.count };
     if (i >= MAX_BUGS) {
@@ -137,8 +155,8 @@ export async function proveFindings({ findings, ticket, model, modelName, app, l
       continue;
     }
     try {
-      const checks = await proveOne({ model, env, app, startPage, finding: group.finding, usage, modelName, launchBrowser });
-      results.push({ ...base, ...conclude(checks), checks });
+      const { checks, outside } = await proveOne({ model, env, app, startPage, finding: group.finding, usage, modelName, launchBrowser, used });
+      results.push({ ...base, ...conclude(checks, outside), checks });
     } catch (error) {
       results.push({ ...base, verdict: 'unproven', failed: true, reason: `the check could not run: ${String(error?.message ?? error).split('\n')[0].slice(0, 160)}`, checks: [] });
     }

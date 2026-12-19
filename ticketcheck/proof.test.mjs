@@ -160,11 +160,15 @@ test('turning the expectation around after a pass is not proof', () => {
   assert.equal(conclude([check('asExpected')]).verdict, 'notSeen');
   assert.equal(conclude([check('invalid')]).verdict, 'unproven');
   assert.equal(conclude([]).verdict, 'unproven');
+  assert.equal(conclude([], 'not in the ticket').verdict, 'outside');
+  assert.equal(conclude([check('asExpected')], 'not in the ticket').verdict, 'outside');
+  assert.equal(conclude([check('confirmed')], 'not in the ticket').verdict, 'confirmed');
 });
 
 const usage = { inputTokens: { total: 10, noCache: 10 }, outputTokens: { total: 5, text: 5 } };
 const say = (text) => ({ content: [{ type: 'text', text }], finishReason: { unified: 'stop' }, usage, warnings: [] });
-const callCheck = (input) => ({ content: [{ type: 'tool-call', toolCallId: `c${Math.random()}`, toolName: 'check', input: JSON.stringify(input) }], finishReason: { unified: 'tool-calls' }, usage, warnings: [] });
+const callTool = (toolName, input) => ({ content: [{ type: 'tool-call', toolCallId: `c${Math.random()}`, toolName, input: JSON.stringify(input) }], finishReason: { unified: 'tool-calls' }, usage, warnings: [] });
+const callCheck = (input) => callTool('check', input);
 const app = () => ({ ...env, users: ['a'], usersHelp: 'a' });
 async function run(answers, findings) {
   let n = 0;
@@ -192,6 +196,20 @@ test('checks per report are limited, wrong recipes can be fixed, and a broken AI
   assert.match(toMarkdown(buildReport({ run: { explore: { ended: 'finished', findings: [finding('Search misses the middle')] } } }, broken)), /Not proven \(1\)/);
 });
 
+test('the same steps cannot answer two different reports, and a report outside the ticket is only a remark', async () => {
+  const steps = recipe({ steps: [post({ name: { length: 9 } })] });
+  const { out } = await run([callCheck(steps), say('done'), callCheck(steps), callTool('notInTicket', { reason: 'The ticket says nothing about search' })], [finding('Adding a name is refused'), finding('Search ignores capital letters')]);
+  assert.deepEqual(out.results.map((r) => r.verdict), ['notSeen', 'outside']);
+  assert.match(out.results[1].checks[0].reason, /already tested another report/);
+  assert.match(toMarkdown(buildReport({ run: { explore: { ended: 'finished', findings: [] } } }, out)), /Not covered by the ticket \(1\)[\s\S]*Search ignores capital letters/);
+});
+
+test('an impossible date is another problem than a date too far away', () => {
+  const at = (title, due) => result(title, 'confirmed', check('confirmed', { steps: [post({ name: 'x', due })], expected: { is: 'refused' } }));
+  const r = buildReport(report([]), { results: [at('366 days', { daysFromToday: 366 }), at('400 days', { daysFromToday: 400 }), at('30 February', '2027-02-30'), at('month 13', '2027-13-45'), at('yesterday', { daysFromToday: -1 })] });
+  assert.deepEqual(r.confirmed.map((b) => b.title), ['366 days', '30 February', 'yesterday']);
+});
+
 test('repeats are merged, different lengths are not', () => {
   const groups = mergeFindings([finding('Blank name accepted and saved'), finding('Blank name accepted by API'), finding('Name of 10 characters rejected'), finding('Name of 11 characters rejected')]);
   assert.deepEqual(groups.map((g) => g.count), [2, 1, 1]);
@@ -210,7 +228,7 @@ const result = (title, v, proof) => ({ title, titles: [title], count: 1, verdict
 test('the report never says the app is fine, and shows everything even without proof results', () => {
   const findings = [finding('A'), finding('B'), finding('C')];
   const md = toMarkdown(buildReport(report(findings), { results: [result('A', 'confirmed', check('confirmed')), result('B', 'notSeen', check('asExpected')), result('C', 'unproven')] }));
-  assert.match(md, /\*\*1 confirmed bug\*\*[\s\S]*Not proven \(1\)[\s\S]*Not seen again \(1\)[\s\S]*Checked that it is accepted/);
+  assert.match(md, /\*\*1 problem confirmed by code\*\*[\s\S]*Not proven \(1\)[\s\S]*Not seen again \(1\)[\s\S]*Checked that it is accepted/);
   assert.doesNotMatch(md, /behaved correctly/);
   assert.match(toMarkdown(buildReport(report([finding('Long name refused')]))), /Not proven \(1\)/);
 });
@@ -220,7 +238,7 @@ test('a problem the old version has too is kept apart but never hidden', () => {
   const paths = (p, is) => ({ ...at(is), recipe: recipe({ steps: [post({}, p)] }) });
   const r = buildReport(report([]), { comparedWithOld: true, results: [result('A', 'confirmed', paths('/api/a', 'different')), result('B', 'confirmed', paths('/api/b', 'same')), result('C', 'confirmed', paths('/api/c', 'notPossible')), result('D', 'confirmed', paths('/api/a', 'same'))] });
   assert.deepEqual([r.confirmed.map((b) => b.title), r.alsoBefore.map((b) => b.title)], [['A', 'C'], ['B', 'D']]);
-  assert.match(toMarkdown(r), /2 confirmed bugs[\s\S]*Same as before this change \(2\)[\s\S]*the work is not finished/);
+  assert.match(toMarkdown(r), /4 problems confirmed by code: 2 new, 2 also in the old version[\s\S]*Also in the old version \(2\)[\s\S]*the work is not finished/);
 });
 
 test('one bug under several criteria, lengths and users is one entry; different bugs stay apart', () => {
