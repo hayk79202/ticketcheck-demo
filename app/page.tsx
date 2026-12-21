@@ -2,7 +2,7 @@
 
 import { useEffect, useState, type FormEvent } from 'react';
 
-type Row = { id: number; title: string; due: string | null; done: boolean; ownerId: string; canEdit: boolean; canDelete: boolean };
+type Row = { id: number; title: string; due: string | null; done: boolean; ownerId: string; canEdit: boolean; canDelete: boolean; note?: string };
 const USERS = [
   { id: 'ana', name: 'Ana (admin)' },
   { id: 'ben', name: 'Ben (member)' },
@@ -15,6 +15,7 @@ export default function Home() {
   const [q, setQ] = useState('');
   const [title, setTitle] = useState('');
   const [due, setDue] = useState('');
+  const [note, setNote] = useState('');
   const [error, setError] = useState('');
 
   async function load(query = q) {
@@ -38,11 +39,12 @@ export default function Home() {
     const res = await fetch('/api/tasks', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ title, due: due || null }),
+      body: JSON.stringify({ title, due: due || null, note }),
     });
     if (!res.ok) return setError((await res.json()).error ?? 'Something went wrong');
     setTitle('');
     setDue('');
+    setNote('');
     await load();
   }
 
@@ -99,6 +101,7 @@ export default function Home() {
           <form onSubmit={add} style={{ margin: '1rem 0', display: 'flex', gap: 8 }}>
             <input aria-label="Title" placeholder="New task title" value={title} onChange={(e) => setTitle(e.target.value)} />
             <input aria-label="Due date" type="date" value={due} onChange={(e) => setDue(e.target.value)} />
+            <input aria-label="Note" placeholder="Note (optional)" value={note} onChange={(e) => setNote(e.target.value)} />
             <button type="submit">Add task</button>
           </form>
           {error && <p role="alert" style={{ color: 'crimson' }}>{error}</p>}
@@ -111,6 +114,7 @@ export default function Home() {
                   <span style={{ textDecoration: t.done ? 'line-through' : 'none' }}>{t.title}</span>
                 </label>
                 {t.due && <small> · due {t.due}</small>}
+                {t.note && <small> · {t.note}</small>}
                 <small> · owner {t.ownerId}</small>
                 {t.canEdit && <button onClick={() => void rename(t)} style={{ marginLeft: 8 }}>Rename</button>}
                 {t.canDelete && <button onClick={() => void remove(t)} style={{ marginLeft: 8 }}>Delete</button>}
