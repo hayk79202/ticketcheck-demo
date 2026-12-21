@@ -14,7 +14,7 @@ export function nextId(): number {
   return g.__nextId!++;
 }
 
-export const TITLE_MAX = 80;
+export const TITLE_MAX = 100;
 
 /** Returns an error message, or null when the title is valid. */
 export function validateTitle(title: unknown): string | null {
