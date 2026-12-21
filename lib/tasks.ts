@@ -44,8 +44,9 @@ export function canDelete(user: User, task: Task): boolean {
 }
 
 export function search(list: Task[], q: string): Task[] {
-  if (!q) return list;
-  return list.filter((t) => t.title.includes(q));
+  const text = q.trim();
+  if (!text) return list;
+  return list.filter((t) => t.title.includes(text));
 }
 
 export function view(user: User, t: Task) {
