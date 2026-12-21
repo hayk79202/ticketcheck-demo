@@ -16,6 +16,7 @@ export default function Home() {
   const [title, setTitle] = useState('');
   const [due, setDue] = useState('');
   const [error, setError] = useState('');
+  const [hideDone, setHideDone] = useState(false);
 
   async function load(query = q) {
     const res = await fetch(`/api/tasks?q=${encodeURIComponent(query)}`);
@@ -81,6 +82,8 @@ export default function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [q]);
 
+  const shown = hideDone && !q ? tasks.filter((t) => !t.done) : tasks;
+
   return (
     <main>
       <h1>Team Tasks</h1>
@@ -103,8 +106,11 @@ export default function Home() {
           </form>
           {error && <p role="alert" style={{ color: 'crimson' }}>{error}</p>}
           <input aria-label="Search" placeholder="Search tasks" value={q} onChange={(e) => setQ(e.target.value)} />
+          <label>
+            <input type="checkbox" checked={hideDone} onChange={(e) => setHideDone(e.target.checked)} /> Hide done tasks
+          </label>
           <ul>
-            {tasks.map((t) => (
+            {shown.map((t) => (
               <li key={t.id} style={{ margin: '0.5rem 0' }}>
                 <label>
                   <input type="checkbox" checked={t.done} onChange={() => void toggle(t)} />{' '}
